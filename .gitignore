@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+__pycache__/
+*.pyc
+.ruff_cache/
+/dist/*.apk
+/dist/*.exe

@@ -1,0 +1,12 @@
+<resources>
+    <color name="brand">#80DACA</color>
+    <color name="brand_dark">#A2EBDF</color>
+    <color name="desk">#121A1D</color>
+    <color name="sidebar">#142023</color>
+    <color name="bar">#1B272B</color>
+    <color name="bar_line">#313F44</color>
+    <color name="icon">#E2EFEE</color>
+    <color name="icon_dim">#9EB4B6</color>
+    <color name="tool_sel">#20443F</color>
+    <color name="danger">#FFA4A4</color>
+</resources>

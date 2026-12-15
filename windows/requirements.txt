@@ -1,0 +1,17 @@
+altgraph==0.17.5
+cffi==2.1.1
+colorama==0.4.6
+cryptography==51.0.1
+packaging==26.4
+pefile==2024.8.26
+pillow==13.0.0
+pycparser==3.12
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pypdfium2==5.15.2
+pyqt5==5.15.11
+pyqt5-qt5==5.15.2
+pyqt5-sip==12.20.1
+pywin32-ctypes==0.2.3
+qrcode==8.2
+setuptools==84.2.1
