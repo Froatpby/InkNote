@@ -11,7 +11,39 @@ object NotebookSerializer {
     private const val VERSION = 5
     private const val MAX_READ_VERSION = 5
 
+    // One bounded conversion buffer per read or save, shared by all strokes.
+    // The on-disk representation remains big-endian IEEE 754 triples.
+    private class PointBuffer {
+        private val bytes = ByteArray(16 * 1024)
+        private val floats = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).asFloatBuffer()
+
+        fun write(out: DataOutputStream, points: FloatArray) {
+            var offset = 0
+            while (offset < points.size) {
+                val n = minOf(floats.capacity(), points.size - offset)
+                floats.clear()
+                floats.put(points, offset, n)
+                out.write(bytes, 0, n * 4)
+                offset += n
+            }
+        }
+
+        fun read(input: DataInputStream, count: Int): FloatArray {
+            val points = FloatArray(count)
+            var offset = 0
+            while (offset < count) {
+                val n = minOf(floats.capacity(), count - offset)
+                input.readFully(bytes, 0, n * 4)
+                floats.clear()
+                floats.get(points, offset, n)
+                offset += n
+            }
+            return points
+        }
+    }
+
     fun write(nb: Notebook): ByteArray {
+        val buffer = PointBuffer()
         val bos = ByteArrayOutputStream(64 * 1024)
         val out = DataOutputStream(BufferedOutputStream(bos, 64 * 1024))
         out.writeInt(MAGIC)
@@ -52,9 +84,7 @@ object NotebookSerializer {
                         out.writeInt(it.color)
                         out.writeFloat(it.width)
                         out.writeInt(it.points.size)
-                        val bb = ByteBuffer.allocate(it.points.size * 4).order(ByteOrder.BIG_ENDIAN)
-                        bb.asFloatBuffer().put(it.points)
-                        out.write(bb.array())
+                        buffer.write(out, it.points)
                     }
                     is ImageItem -> {
                         out.writeByte(2)
@@ -98,6 +128,7 @@ object NotebookSerializer {
         val pages = ArrayList<Page>(nPages)
         val templates = Template.entries
         val kinds = StrokeKind.entries
+        val buffer = PointBuffer()
         repeat(nPages) {
             val pid = readStr(inp)
             val tpl = templates.getOrElse(inp.readInt()) { Template.BLANK }
@@ -133,10 +164,7 @@ object NotebookSerializer {
                         val width = inp.readFloat()
                         val sz = inp.readInt()
                         if (sz < 0 || sz > 3_000_000) throw IOException("Bad stroke size: $sz")
-                        val bytes = ByteArray(sz * 4)
-                        inp.readFully(bytes)
-                        val pts = FloatArray(sz)
-                        ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).asFloatBuffer().get(pts)
+                        val pts = buffer.read(inp, sz)
                         if (sz >= 3) {
                             val validSz = (sz / 3) * 3
                             items.add(Stroke(kind, color, width, if (validSz == sz) pts else pts.copyOf(validSz)))
@@ -178,6 +206,7 @@ object NotebookSerializer {
     }
 
     private fun writeStr(out: DataOutputStream, s: String) {
+        if (s.isEmpty()) { out.writeInt(0); return }
         val b = s.toByteArray(Charsets.UTF_8)
         out.writeInt(b.size); out.write(b)
     }
@@ -185,6 +214,7 @@ object NotebookSerializer {
     private fun readStr(inp: DataInputStream): String {
         val n = inp.readInt()
         if (n < 0 || n > 16 * 1024 * 1024) throw IOException("Bad string length: $n")
+        if (n == 0) return ""
         val b = ByteArray(n); inp.readFully(b)
         return String(b, Charsets.UTF_8)
     }

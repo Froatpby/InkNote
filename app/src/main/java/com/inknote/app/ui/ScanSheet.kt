@@ -13,6 +13,11 @@ internal class ScanSheet(private val host:Activity, private val source:Bitmap, a
     private val d=resources.displayMetrics.density
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val transform=Matrix()
+    private val inverse=Matrix()
+    private val outline=Path()
+    private val mapped=FloatArray(8)
+    private val next=FloatArray(8)
+    private val xy=FloatArray(2)
     private val corners=if(auto) estimate(source) else full()
     private var drag=-1
     private var turns=0
@@ -30,10 +35,11 @@ internal class ScanSheet(private val host:Activity, private val source:Bitmap, a
         val threshold=(sum/count+14).toInt().coerceIn(88,224)
         val result=full()
         val scores=FloatArray(4) { -Float.MAX_VALUE }
+        val s=FloatArray(4)
         for(x in step until b.width-step step step) for(t in step until b.height-step step step) {
             if(y(x,t)<threshold || y(x-step,t)<threshold || y(x,t+step)<threshold) continue
             val u=x.toFloat()/b.width; val v=t.toFloat()/b.height
-            val s=floatArrayOf(-u-v,u-v,u+v,v-u)
+            s[0]=-u-v; s[1]=u-v; s[2]=u+v; s[3]=v-u
             for(i in 0..3) if(s[i]>scores[i]) {
                 scores[i]=s[i];result[2*i]=x.toFloat();result[2*i+1]=t.toFloat()
             }
@@ -44,7 +50,7 @@ internal class ScanSheet(private val host:Activity, private val source:Bitmap, a
         val i=2*it;val j=(i+2)%8;val k=(i+4)%8
         (q[j]-q[i])*(q[k+1]-q[j+1])-(q[j+1]-q[i+1])*(q[k]-q[j])>16
     }
-    private fun viewPoints()=corners.clone().also { transform.mapPoints(it) }
+    private fun viewPoints()=mapped.also { transform.mapPoints(it, corners) }
     override fun onDraw(c:Canvas) {
         c.drawColor(0xff162535.toInt())
         val angle=90f*turns
@@ -54,9 +60,9 @@ internal class ScanSheet(private val host:Activity, private val source:Bitmap, a
         transform.postRotate(angle);transform.postScale(s,s);transform.postTranslate(width/2f,height/2f)
         c.drawBitmap(source,transform,null)
         val p=viewPoints()
-        val path=Path().apply { moveTo(p[0],p[1]);for(i in 1..3) lineTo(p[i*2],p[i*2+1]);close() }
+        outline.apply { rewind();moveTo(p[0],p[1]);for(i in 1..3) lineTo(p[i*2],p[i*2+1]);close() }
         paint.color=0xff36d7e5.toInt();paint.style=Paint.Style.STROKE;paint.strokeWidth=2*d
-        c.drawPath(path,paint)
+        c.drawPath(outline,paint)
         paint.style=Paint.Style.FILL
         for(i in 0..3)c.drawCircle(p[i*2],p[i*2+1],if(drag==i) 13*d else 8*d,paint)
     }
@@ -66,10 +72,10 @@ internal class ScanSheet(private val host:Activity, private val source:Bitmap, a
             drag=(0..3).minBy { hypot(event.x-p[it*2],event.y-p[it*2+1]) }
         }
         if(event.action==MotionEvent.ACTION_MOVE && drag>=0) {
-            val xy=floatArrayOf(event.x,event.y)
-            val inv=Matrix()
-            transform.invert(inv);inv.mapPoints(xy)
-            val next=corners.clone()
+            xy[0]=event.x; xy[1]=event.y
+            if (!transform.invert(inverse)) return true
+            inverse.mapPoints(xy)
+            corners.copyInto(next)
             next[2*drag]=xy[0].coerceIn(0f,source.width.toFloat())
             next[2*drag+1]=xy[1].coerceIn(0f,source.height.toFloat())
             if(valid(next)) next.copyInto(corners)

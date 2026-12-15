@@ -68,6 +68,23 @@ class InkTest {
         assertEquals("测试",copy.pages[0].notes)
         assertEquals(StrokeKind.BALLPOINT,(copy.pages[0].items[1] as Stroke).kind)
     }
+    @Test fun longAndShortStrokesShareBufferWithoutChangingCoordinates() {
+        val page = Page()
+        val nb = Notebook("ink", "笔迹", arrayListOf(page))
+        for (count in listOf(1, 1365, 1366, 9000, 2)) {
+            val points = FloatArray(count * 3) { if (it % 3 == 2) 0.65f else it * 0.125f - 32f }
+            page.items.add(Stroke(StrokeKind.PEN, Color.BLACK, 1.5f, points))
+        }
+        val bytes = NotebookSerializer.write(nb)
+        val copy = NotebookSerializer.read("ink", bytes.inputStream())
+        val restored = copy.pages.single().items
+        assertEquals(page.items.size, restored.size)
+        for (i in restored.indices) {
+            assertArrayEquals((page.items[i] as Stroke).points, (restored[i] as Stroke).points, 0f)
+        }
+        assertArrayEquals(bytes, NotebookSerializer.write(copy))
+    }
+
     @Test fun legacy() {
         for(ver in 1..4) {
             val b=ByteArrayOutputStream()
