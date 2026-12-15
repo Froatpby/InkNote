@@ -1,5 +1,6 @@
 package com.inknote.app.ink
 
+import android.graphics.RenderNode
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.widget.RadioButton
@@ -18,6 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = App::class, qualifiers = "mdpi")
@@ -155,6 +157,41 @@ class CanvasFollowTest {
         assertEquals(points[points.size - 3], tap[0], 0.001f)
         assertEquals(points[1], tap[1], 0.001f)
         return (tap[0] - points[0]) * scale
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun recordedPagesSurviveAppendUndoAndPan() {
+        Prefs.stylusOnly = false
+        val target = RenderNode("test")
+        target.setPosition(0, 0, 1000, 1000)
+        for (infinite in listOf(false, true)) {
+            val view = canvas(infinite)
+            fun draw() {
+                val c = target.beginRecording()
+                try {
+                    assertTrue(c.isHardwareAccelerated)
+                    view.draw(c)
+                } finally {
+                    target.endRecording()
+                }
+            }
+            draw()
+            repeat(70) { i ->
+                view.input(MotionEvent.ACTION_DOWN, 200f + i, pen = false)
+                view.input(MotionEvent.ACTION_UP, 210f + i, pen = false)
+                draw()
+            }
+            repeat(10) { view.undoAction() }
+            draw()
+            repeat(10) { view.redoAction() }
+            view.tool = Tool.HAND
+            view.input(MotionEvent.ACTION_DOWN, 10f, pen = false)
+            view.input(MotionEvent.ACTION_MOVE, 900f, pen = false)
+            draw()
+            view.input(MotionEvent.ACTION_UP, 900f, pen = false)
+            assertEquals(70, view.notebook!!.pages.single().items.size)
+        }
+        target.discardDisplayList()
     }
 
     @Test fun latePagesKeepSmallMovementsAtHighZoom() {

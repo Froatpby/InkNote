@@ -121,6 +121,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         var pdfBmpRef: Bitmap? = null
         var excl = 0
         var recorded = 0
+        val region = RectF()
         val additions = ArrayList<RenderNode>()
 
         fun clear() {
@@ -1409,7 +1410,12 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             canvas.save()
             canvas.translate(offX, offY)
             canvas.scale(scale, scale)
-            PageRenderer.drawInfiniteRegion(canvas, p, visibleRegion, dir, if (p === excludedPage) excluded else null, onImageReady = imageReadyCallback)
+            if (canvas.isHardwareAccelerated && gapPreview == null) {
+                PageRenderer.drawInfiniteBackground(canvas, p, visibleRegion)
+                drawRecordedPage(canvas, p, null, visibleRegion)
+            } else {
+                PageRenderer.drawInfiniteRegion(canvas, p, visibleRegion, dir, if (p === excludedPage) excluded else null, onImageReady = imageReadyCallback)
+            }
             canvas.restore()
             return
         }
@@ -1427,7 +1433,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             val right = (pageLeft[i] + p.width) * scale + offX
             val top = pageTop[i] * scale + offY + if (i > gapPage) extend else 0f
             val bot = top + p.height * scale + if (i == gapPage) extend else 0f
-            if (if (vertical) top > height else left > width) break
+            if ((vertical && top > height) || (!vertical && left > width)) break
             if (right < 0 || left > width || bot < 0 || top > height) continue
             if (firstVis < 0) firstVis = i
             lastVis = i
@@ -1473,17 +1479,29 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         return b
     }
 
-    private fun drawRecordedPage(canvas: Canvas, p: Page, pdfBmp: Bitmap?) {
+    private fun drawRecordedPage(canvas: Canvas, p: Page, pdfBmp: Bitmap?, viewport: RectF? = null) {
         val e = nodes.getOrPut(p) { NodeEntry() }
         val exclHash = if (p === excludedPage) System.identityHashCode(excluded) else 0
-        if (e.version != p.version || e.pdfBmpRef !== pdfBmp || e.excl != exclHash ||
+        val reframe = viewport != null && (!e.region.contains(viewport) || e.region.width() > viewport.width() * 3f)
+        if (reframe || e.version != p.version || e.pdfBmpRef !== pdfBmp || e.excl != exclHash ||
             !e.node.hasDisplayList() || e.additions.any { !it.hasDisplayList() }) {
             e.clear()
-            e.node.setPosition(0, 0, ceil(p.width).toInt(), ceil(p.height).toInt())
+            if (viewport != null) {
+                // Leave room for edge following and short pans. Re-record once
+                // the screen leaves this region or zoom makes it excessive.
+                e.region.set(viewport)
+                e.region.inset(-viewport.width() * 0.25f, -viewport.height() * 0.25f)
+            } else e.region.set(0f, 0f, p.width, p.height)
+            e.node.setPosition(floor(e.region.left).toInt(), floor(e.region.top).toInt(),
+                ceil(e.region.right).toInt(), ceil(e.region.bottom).toInt())
             val rc = e.node.beginRecording()
             try {
-                PageRenderer.drawPage(rc, p, pdfBmp, dir, if (p === excludedPage) excluded else null) {
-                    p.touch(); invalidate()
+                val omit = if (p === excludedPage) excluded else null
+                val ready = { p.touch(); invalidate() }
+                if (viewport == null) PageRenderer.drawPage(rc, p, pdfBmp, dir, omit, onImageReady = ready)
+                else {
+                    rc.translate(-e.node.left.toFloat(), -e.node.top.toFloat())
+                    PageRenderer.drawInfiniteItems(rc, p, e.region, dir, omit, onImageReady = ready)
                 }
             } finally {
                 e.node.endRecording()
@@ -1496,9 +1514,10 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         // to be re-recorded just because a new stroke was added.
         if (p.items.size - e.recorded >= 64) {
             val batch = RenderNode("ink")
-            batch.setPosition(0, 0, ceil(p.width).toInt(), ceil(p.height).toInt())
+            batch.setPosition(e.node.left, e.node.top, e.node.right, e.node.bottom)
             val rc = batch.beginRecording()
             try {
+                if (viewport != null) rc.translate(-batch.left.toFloat(), -batch.top.toFloat())
                 drawNewStrokes(rc, p, e.recorded)
             } finally {
                 batch.endRecording()
@@ -1509,7 +1528,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         for (batch in e.additions) canvas.drawRenderNode(batch)
         if (e.recorded < p.items.size) {
             canvas.save()
-            canvas.clipRect(0f, 0f, p.width, p.height)
+            canvas.clipRect(e.region)
             drawNewStrokes(canvas, p, e.recorded)
             canvas.restore()
         }

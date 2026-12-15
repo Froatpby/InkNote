@@ -78,6 +78,13 @@ object PageRenderer {
         onImageReady: (() -> Unit)? = null,
     ) {
         drawInfiniteBackground(c, page, vis)
+        drawInfiniteItems(c, page, vis, dir, exclude, forExport, onImageReady)
+    }
+
+    internal fun drawInfiniteItems(
+        c: Canvas, page: Page, vis: RectF, dir: File?, exclude: Set<PageItem>?,
+        forExport: Boolean = false, onImageReady: (() -> Unit)? = null,
+    ) {
         val dark = isDark(page.bgColor)
         for (it in page.visibleItems()) {
             if (exclude != null && it in exclude) continue
