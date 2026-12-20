@@ -10,12 +10,17 @@ object NotebookSerializer {
     private const val MAGIC = 0x494E4B4E // "INKN"
     private const val VERSION = 5
     private const val MAX_READ_VERSION = 5
+    private val baseLayer = "base".toByteArray(Charsets.UTF_8)
 
     // One bounded conversion buffer per read or save, shared by all strokes.
     // The on-disk representation remains big-endian IEEE 754 triples.
     private class PointBuffer {
         private val bytes = ByteArray(16 * 1024)
         private val floats = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).asFloatBuffer()
+
+        // IDs, layers and points are read sequentially. Their temporary
+        // storage can be shared even for a notebook with hundreds of pages.
+        fun field(input: DataInputStream) = readStr(input,bytes)
 
         fun write(out: DataOutputStream, points: FloatArray) {
             var offset = 0
@@ -39,6 +44,17 @@ object NotebookSerializer {
                 offset += n
             }
             return points
+        }
+
+        fun discard(input: DataInputStream, count: Int) {
+            // readFully detects a truncated final stroke even on streams that
+            // allow skipping beyond EOF. Do not allocate or convert its points.
+            var left = count * 4
+            while (left > 0) {
+                val n = minOf(bytes.size, left)
+                input.readFully(bytes, 0, n)
+                left -= n
+            }
         }
     }
 
@@ -114,7 +130,17 @@ object NotebookSerializer {
         return bos.toByteArray()
     }
 
-    fun read(id: String, input: InputStream): Notebook {
+    fun read(id: String, input: InputStream): Notebook = decode(id, input, false)
+
+    // This partial view cannot be passed to the notebook save API.
+    internal class Index(val id: String, val pdfFile: String?, val pages: List<Page>)
+
+    internal fun readIndex(id: String, input: InputStream): Index {
+        val book = decode(id, input, true)
+        return Index(id, book.pdfFile, book.pages)
+    }
+
+    private fun decode(id: String, input: InputStream, indexOnly: Boolean): Notebook {
         val inp = DataInputStream(BufferedInputStream(input, 64 * 1024))
         if (inp.readInt() != MAGIC) throw IOException("Bad notebook file")
         val ver = inp.readInt()
@@ -151,11 +177,11 @@ object NotebookSerializer {
             val layers=if(ver>=5) readStr(inp) else ""
             val n = inp.readInt()
             if (n < 0 || n > 500000) throw IOException("Bad item count: $n")
-            val items = ArrayList<PageItem>(n)
+            val items = ArrayList<PageItem>(if (indexOnly) minOf(n, 32) else n)
             repeat(n) { pos ->
-                val uid = if (ver >= 5) readStr(inp) else "legacy_$pos"
-                val meta = if (ver >= 5) readStr(inp) else ""
-                val layer=if(ver>=5) readStr(inp) else "base"
+                val uid = if (ver >= 5) buffer.field(inp) else "legacy_$pos"
+                val meta = if (ver >= 5) buffer.field(inp) else ""
+                val layer=if(ver>=5) buffer.field(inp) else "base"
                 val oldCount = items.size
                 when (inp.readByte().toInt()) {
                     1 -> {
@@ -164,10 +190,12 @@ object NotebookSerializer {
                         val width = inp.readFloat()
                         val sz = inp.readInt()
                         if (sz < 0 || sz > 3_000_000) throw IOException("Bad stroke size: $sz")
-                        val pts = buffer.read(inp, sz)
-                        if (sz >= 3) {
+                        if (indexOnly && (meta.isEmpty() || StrokeTip.onlyTip(meta))) {
+                            buffer.discard(inp, sz)
+                        } else {
+                            val pts = buffer.read(inp, sz)
                             val validSz = (sz / 3) * 3
-                            items.add(Stroke(kind, color, width, if (validSz == sz) pts else pts.copyOf(validSz)))
+                            if (validSz >= 3) items.add(Stroke(kind, color, width, if (validSz == sz) pts else pts.copyOf(validSz)))
                         }
                     }
                     2 -> {
@@ -207,15 +235,17 @@ object NotebookSerializer {
 
     private fun writeStr(out: DataOutputStream, s: String) {
         if (s.isEmpty()) { out.writeInt(0); return }
-        val b = s.toByteArray(Charsets.UTF_8)
+        val b = if (s == "base") baseLayer else s.toByteArray(Charsets.UTF_8)
         out.writeInt(b.size); out.write(b)
     }
 
-    private fun readStr(inp: DataInputStream): String {
+    private fun readStr(inp: DataInputStream, scratch: ByteArray? = null): String {
         val n = inp.readInt()
         if (n < 0 || n > 16 * 1024 * 1024) throw IOException("Bad string length: $n")
         if (n == 0) return ""
-        val b = ByteArray(n); inp.readFully(b)
-        return String(b, Charsets.UTF_8)
+        val b = scratch?.takeIf { it.size >= n } ?: ByteArray(n)
+        inp.readFully(b,0,n)
+        if (n == baseLayer.size && baseLayer.indices.all { b[it] == baseLayer[it] }) return "base"
+        return String(b,0,n,Charsets.UTF_8)
     }
 }

@@ -45,6 +45,7 @@ object UiKit {
     val TAPE_COLORS = intArrayOf(
         0xFFF59E0B.toInt(), 0xFF3B82F6.toInt(), 0xFF10B981.toInt(),
         0xFFEC4899.toInt(), 0xFF8B5CF6.toInt(), 0xFF64748B.toInt(),
+        0xFFFFE39B.toInt(), 0xFF9BDAD6.toInt(),
     )
 
     val PAPER_COLORS = listOf(
@@ -60,34 +61,24 @@ object UiKit {
 
     fun writingFollowControl(ctx: Context): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(0, dp(ctx, 8f), 0, dp(ctx, 6f))
         addView(TextView(ctx).apply {
-            text = "自动跟随书写"
-            textSize = 14f
-            setTextColor(color(ctx, R.color.icon))
+            text="自动跟随书写"
+            textSize=15f
+            paint.isFakeBoldText=true
+            setTextColor(color(ctx,R.color.icon))
         })
         addView(TextView(ctx).apply {
-            text = "靠近左右边缘继续向外写时，画布缓慢平移。停笔即停。"
-            textSize = 12f
-            setTextColor(color(ctx, R.color.icon_dim))
+            text="靠近左右边缘继续向外写时，画布缓慢平移。停笔即停。"
+            textSize=12f
+            setTextColor(color(ctx,R.color.icon_dim))
+            setPadding(0,dp(ctx,4f),0,dp(ctx,10f))
         })
-        val selected = Prefs.writingFollow
-        addView(RadioGroup(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            for (mode in WritingFollow.entries) {
-                addView(RadioButton(ctx).apply {
-                    id = View.generateViewId()
-                    text = mode.label
-                    textSize = 13f
-                    minHeight = dp(ctx, 44f)
-                    isChecked = mode == selected
-                    setOnClickListener { Prefs.writingFollow = mode }
-                }, RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            }
+        addView(ctx.settingChoices(WritingFollow.entries.map { it.label },Prefs.writingFollow.ordinal) {
+            Prefs.writingFollow=WritingFollow.entries[it]
         })
     }
 
-    fun color(ctx: Context, id: Int): Int = ContextCompat.getColor(ctx, id)
+    fun color(ctx: Context, id: Int): Int = Palette.current.colors[id] ?: ContextCompat.getColor(ctx, id)
 
     fun roundBg(fill: Int, radiusPx: Float, strokeColor: Int = 0, strokePx: Int = 0): GradientDrawable =
         GradientDrawable().apply {
@@ -98,7 +89,7 @@ object UiKit {
 
     fun rippleRound(ctx: Context, fill: Int, radiusDp: Float, strokeColor: Int = 0, strokeDp: Float = 0f): RippleDrawable {
         val bg = roundBg(fill, dpF(ctx, radiusDp), strokeColor, dp(ctx, strokeDp))
-        return RippleDrawable(ColorStateList.valueOf(0x22198981), bg, roundBg(Color.WHITE, dpF(ctx, radiusDp)))
+        return RippleDrawable(ColorStateList.valueOf((color(ctx,R.color.brand) and 0xffffff) or 0x22000000), bg, roundBg(Color.WHITE, dpF(ctx, radiusDp)))
     }
 
     fun iconBtn(
@@ -118,6 +109,7 @@ object UiKit {
         setPadding(pad, pad, pad, pad)
         scaleType = ImageView.ScaleType.FIT_CENTER
         setImageResource(icon)
+        imageTintList = ColorStateList.valueOf(color(ctx, R.color.icon))
         contentDescription = desc
         tooltipText = desc
         background = rippleRound(ctx, Color.TRANSPARENT, 10f)
@@ -218,12 +210,13 @@ class ToolButtonView(
     onClick: (View) -> Unit,
 ) : View(ctx) {
 
+    var iconOnly = false
     var caseTool: String? = null
         set(value) { if (field != value) { field = value; invalidate() } }
     var accentColor: Int = 0xFF1F2430.toInt()
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; invalidate() } }
     var isPicked: Boolean = false
-        set(v) { field = v; isSelected = v; invalidate() }
+        set(v) { if (field != v) { field = v; isSelected = v; invalidate() } }
 
     private val d = ctx.resources.displayMetrics.density
     private val pFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -269,13 +262,16 @@ class ToolButtonView(
 
         if (isPicked) {
             pFill.color = UiKit.color(context, R.color.tool_sel)
-            rect.set(cx - 18*d, 1*d, cx + 18*d, 35*d)
-            c.drawRoundRect(rect, 17*d, 17*d, pFill)
+            rect.set(d, d, w - d, h - d)
+            c.drawRoundRect(rect, 12*d, 12*d, pFill)
+            pStroke.color = (brand and 0xffffff) or 0x40000000
+            pStroke.strokeWidth = d
+            c.drawRoundRect(rect, 12*d, 12*d, pStroke)
         }
 
         val lift = if (isPicked) -1.5f * d else 0f
         c.save()
-        c.translate(0f, lift)
+        c.translate(0f, if (iconOnly) h / 2f - 18.5f * d else lift)
         val topY = 5f * d
         val botY = 32f * d
         val midY = (topY + botY) / 2f
@@ -310,6 +306,7 @@ class ToolButtonView(
         }
         c.restore()
 
+        if (iconOnly) return
         pText.color = if (isPicked) brand else dimColor
         pText.isFakeBoldText = isPicked
         c.drawText(caseTool ?: glyph.label, cx, h - 5.5f * d, pText)
@@ -553,12 +550,18 @@ class ToolButtonView(
 /** Circular color swatch button with a selection ring. */
 class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
     var dotColor: Int = Color.BLACK
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; invalidate() } }
     var isPicked: Boolean = false
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; isSelected = v; invalidate() } }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val mark = Path()
     private val d = ctx.resources.displayMetrics.density
 
     init {
@@ -569,6 +572,7 @@ class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
         }
         isClickable = true
         isFocusable = true
+        background = UiKit.rippleRound(context, Color.TRANSPARENT, sizeDp / 2f)
     }
 
     override fun onDraw(c: Canvas) {
@@ -585,6 +589,13 @@ class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
             ring.strokeWidth = 2.2f * d
             ring.color = UiKit.color(context, R.color.brand)
             c.drawCircle(cx, cy, maxR, ring)
+            tick.strokeWidth = 1.9f * d
+            tick.color = if (Color.luminance(display) > 0.35f) 0xff17232a.toInt() else Color.WHITE
+            mark.rewind()
+            mark.moveTo(cx - r * .46f, cy)
+            mark.lineTo(cx - r * .12f, cy + r * .33f)
+            mark.lineTo(cx + r * .46f, cy - r * .34f)
+            c.drawPath(mark, tick)
         }
     }
 }
@@ -592,11 +603,14 @@ class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
 /** Circular stroke-width indicator dot (like GoodNotes' 3 width slots). */
 class WidthDotView(ctx: Context, sizeDp: Float = 30f) : View(ctx) {
     var radiusFraction: Float = 0.35f
-        set(v) { field = v.coerceIn(0.15f, 0.72f); invalidate() }
+        set(v) {
+            val value = v.coerceIn(0.15f, 0.72f)
+            if (field != value) { field = value; invalidate() }
+        }
     var dotColor: Int = 0xFF2B2F36.toInt()
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; invalidate() } }
     var isPicked: Boolean = false
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; isSelected = v; invalidate() } }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val d = ctx.resources.displayMetrics.density
@@ -609,16 +623,62 @@ class WidthDotView(ctx: Context, sizeDp: Float = 30f) : View(ctx) {
         }
         isClickable = true
         isFocusable = true
+        background = UiKit.rippleRound(context, Color.TRANSPARENT, sizeDp / 2f)
     }
 
     override fun onDraw(c: Canvas) {
         val cx = width / 2f; val cy = height / 2f
         val maxR = minOf(cx, cy) - 1.5f * d
+        val radius = maxR * radiusFraction
         if (isPicked) {
-            fill.color = ContextCompat.getColor(context, R.color.tool_sel)
+            fill.color = UiKit.color(context, R.color.brand)
             c.drawCircle(cx, cy, maxR, fill)
+            fill.color = UiKit.color(context, R.color.tool_sel)
+            c.drawCircle(cx, cy, maxR - 1.4f*d, fill)
         }
-        fill.color = if (isPicked) ContextCompat.getColor(context, R.color.brand) else dotColor
-        c.drawCircle(cx, cy, maxR * radiusFraction, fill)
+        // A white or translucent pen must still have visible width choices.
+        val ink = dotColor or 0xff000000.toInt()
+        if (Color.luminance(ink) > 0.7f) {
+            fill.color = UiKit.color(context, R.color.icon_dim)
+            c.drawCircle(cx, cy, radius + 0.8f*d, fill)
+        }
+        fill.color = ink
+        c.drawCircle(cx, cy, radius, fill)
+    }
+}
+
+internal fun Context.settingChoices(labels:List<String>,selected:Int,change:(Int)->Unit): RadioGroup {
+    val ctx=this
+    val brand=UiKit.color(ctx,R.color.brand)
+    val dim=UiKit.color(ctx,R.color.icon_dim)
+    val pad=UiKit.dp(ctx,3f)
+    return RadioGroup(ctx).apply {
+        orientation=RadioGroup.HORIZONTAL
+        setPadding(pad,pad,pad,pad)
+        background=UiKit.roundBg(UiKit.color(ctx,R.color.desk),UiKit.dpF(ctx,13f))
+        fun highlight(index:Int) {
+            for (i in 0 until childCount) {
+                val b=getChildAt(i) as RadioButton
+                b.setTextColor(if(index==i) brand else dim)
+                b.paint.isFakeBoldText=index==i
+                b.background=UiKit.rippleRound(ctx,if(index==i) UiKit.color(ctx,R.color.bar) else Color.TRANSPARENT,10f)
+            }
+        }
+        labels.forEachIndexed { i,label ->
+            addView(RadioButton(ctx).apply {
+                id=View.generateViewId()
+                buttonDrawable=null
+                gravity=Gravity.CENTER
+                setPadding(0,0,0,0)
+                minWidth=0
+                minimumWidth=0
+                minHeight=UiKit.dp(ctx,39f)
+                textSize=13f
+                text=label
+                isChecked=i==selected
+                setOnClickListener { highlight(i);change(i) }
+            },RadioGroup.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))
+        }
+        highlight(selected)
     }
 }

@@ -40,6 +40,7 @@ class Window(QMainWindow):
         self.base = copy.deepcopy(self.data)
         self.active = None
         self.pending = False
+        self.save_due = 0.0
         self.loading = False
         self.page = 0
         self.peer = None
@@ -53,6 +54,9 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.autosave)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.timeout.connect(self.refresh_markdown)
         QShortcut(QKeySequence.Save, self, activated=self.save)
         self.refresh()
         if self.shelf.count():
@@ -124,14 +128,23 @@ class Window(QMainWindow):
         if not menu.isEmpty():
             menu.exec_(self.sheet.viewport().mapToGlobal(pos))
 
+    def refresh_markdown(self):
+        if self.stack.currentIndex() == 2:
+            self.preview.setMarkdown(self.md.toPlainText())
+
     def dirty(self, *args):
         if self.loading or not self.active:
             return
         if self.stack.currentIndex() == 2:
-            self.preview.setMarkdown(self.md.toPlainText())
+            self.preview_timer.start(120)
+        now = time.monotonic()
+        if not self.pending:
+            self.save_due = now + 12
         self.pending = True
-        self.state.setText("正在编辑")
-        self.timer.start(1100)
+        if self.state.text() != "正在编辑":
+            self.state.setText("正在编辑")
+        # Keep the first deadline even if a new stroke arrives before every timeout.
+        self.timer.start(max(0, min(1100, int((self.save_due - now) * 1000))))
 
     def style_text(self, v):
         self.sheet.fontsize = v
@@ -141,7 +154,7 @@ class Window(QMainWindow):
                 font.setPixelSize(v)
                 o.setFont(font)
                 self.data[o.data(0)]["size"] = v
-                self.dirty()
+                self.sheet.mark_changed(o.data(0))
 
     def pick(self):
         c = QColorDialog.getColor(self.sheet.ink, self, "笔与文字颜色")
@@ -153,7 +166,7 @@ class Window(QMainWindow):
             if hasattr(o, "setDefaultTextColor"):
                 o.setDefaultTextColor(c)
                 self.data[o.data(0)]["color"] = signed(c)
-                self.dirty()
+                self.sheet.mark_changed(o.data(0))
 
     def synced(self, notice):
         self.info.setText(notice)
@@ -192,7 +205,7 @@ class Window(QMainWindow):
                 at = pages.index(key)
                 if sheet.patch_items(self.data, key):
                     self.pages, self.page = pages, at
-                    self.n.setText("%d / %d" % (at + 1, len(pages)))
+                    self.update_pager()
                     self.heading.setText(self.data[doc + "/e"]["name"][:48])
                     self.heading.setToolTip(self.data[doc + "/e"]["name"])
                     return
@@ -245,11 +258,20 @@ class Window(QMainWindow):
             if e["id"] == self.active:
                 self.shelf.setCurrentItem(item)
 
+    def update_pager(self):
+        infinite = self.sheet.page.get("infinite", False)
+        self.pager.setVisible(not infinite)
+        self.n.setText("%d / %d" % (self.page + 1, len(self.pages)))
+        self.prev_page.setEnabled(self.page > 0)
+        self.next_page.setEnabled(self.page + 1 < len(self.pages))
+
     def open(self, d, i=0):
+        self.sheet.finish_ink()
         if self.pending and not self.save():
             return
         if d + "/e" not in self.data:
             return
+        self.preview_timer.stop()
         self.sheet.scene().clearFocus()
         self.loading = True
         self.sheet.prefix = ""
@@ -266,9 +288,9 @@ class Window(QMainWindow):
                 )
                 self.page = max(0, min(i, len(self.pages) - 1))
                 key = self.pages[self.page]
-                self.n.setText("%d / %d" % (self.page + 1, len(self.pages)))
                 self.stack.setCurrentIndex(1)
                 self.sheet.open(d, key.split("/")[-1], self.data[key], self.data)
+                self.update_pager()
                 self.sheet.setFocus()
                 self.sheet.setToolTip("双击空白处打字，按 Ctrl 滚轮缩放，右键查看来源，Alt + ← 返回")
             elif root["type"] == "MARKDOWN":
@@ -322,12 +344,17 @@ class Window(QMainWindow):
 
     def autosave(self):
         # A merge may rebuild the scene. Wait until the current stroke is stored.
-        if self.sheet.drawing is not None or self.sheet.composing():
+        if self.stack.currentIndex() == 1 and (
+            self.sheet.drawing is not None or self.sheet.composing() or QApplication.mouseButtons()
+        ):
             self.timer.start(350)
             return
         self.save()
 
     def save(self):
+        if self.sheet.drawing is not None:
+            self.timer.start(350)
+            return False
         if not self.pending or not self.active:
             return True
         self.timer.stop()
@@ -358,22 +385,33 @@ class Window(QMainWindow):
                     if n:
                         self.info.setText("冲突内容已另存副本")
                     reload = True
-                self.db.commit(self.data, self.db.version)
-                self.base, self.rev = self.db.snapshot()
+                changed = self.db.commit(self.data, self.db.version)
+                if not reload:
+                    # Advance the merge base by the exact committed delta.
+                    # A concurrent revision below triggers a full reload.
+                    for key in changed:
+                        if key in self.data:
+                            self.base[key] = copy.deepcopy(self.data[key])
+                        else:
+                            self.base.pop(key, None)
+                    self.rev = self.db.version
             self.pending = False
             self.state.setText("已保存在电脑")
             if reload:
                 self.reload()
             return True
         except Exception as e:
+            self.save_due = time.monotonic() + 12
             self.state.setText("未保存 · " + str(e))
             return False
 
     def turn(self, by):
-        self.open(self.active, self.page + by)
+        target = self.page + by
+        if 0 <= target < len(self.pages) and target != self.page:
+            self.open(self.active, target)
 
     def addpage(self):
-        if not self.save():
+        if self.sheet.page.get("infinite") or not self.save():
             return
         self.data[self.active + "/p/" + uid()] = page(len(self.pages))
         self.dirty()
@@ -569,6 +607,7 @@ class Window(QMainWindow):
             self.peer.ticket = ""
 
     def closeEvent(self, e):
+        self.sheet.finish_ink()
         if not self.save():
             e.ignore()
             QMessageBox.warning(self, "保存失败", self.state.text())
@@ -581,6 +620,7 @@ class Window(QMainWindow):
 
 
 if __name__ == "__main__":
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
     root = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "InkNote"
     if "--check" in sys.argv:

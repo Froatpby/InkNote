@@ -12,8 +12,8 @@ android {
         applicationId = "com.inknote.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.3-lan"
+        versionCode = 15
+        versionName = "1.9.1-lan"
     }
 
     buildTypes {

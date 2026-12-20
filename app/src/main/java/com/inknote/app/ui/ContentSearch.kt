@@ -96,6 +96,24 @@ internal object PdfReader {
 }
 
 internal object ContentSearch {
+    // A page with no content stream is skipped by PDFTextStripper. Preserve
+    // its slot so later hits still navigate to the correct notebook page.
+    internal fun pdfText(doc: PDDocument): JSONArray {
+        val pages = JSONArray()
+        repeat(doc.numberOfPages) { pages.put("") }
+        val writer = java.io.StringWriter()
+        val strip = object : PDFTextStripper() {
+            override fun endPage(page: com.tom_roush.pdfbox.pdmodel.PDPage) {
+                super.endPage(page)
+                pages.put(currentPageNo - 1, writer.toString())
+                writer.buffer.setLength(0)
+            }
+        }
+        strip.sortByPosition = true
+        strip.writeText(doc, writer)
+        return pages
+    }
+
     private val cache get()=File(App.instance.cacheDir,"content-index").apply { mkdirs() }
     private fun textIndex(f:File,name:String,build:()->JSONArray):JSONArray {
         val index=File(cache,name+".json")
@@ -133,19 +151,11 @@ internal object ContentSearch {
                     XMindParser.parse(f).forEach { visit(it.root) }
                 }
                 EntryType.NOTEBOOK -> {
-                    val nb=Repo.loadNotebook(id) ?: error("无法打开")
+                    val nb=Repo.loadIndex(id) ?: error("无法打开")
                     val pdf=nb.pdfFile?.let { file->
                         runCatching {
                             textIndex(File(f.parentFile,file),id+"_pdf") {
-                                PDDocument.load(File(f.parentFile,file)).use { doc->
-                                    val arr=JSONArray()
-                                    val strip=PDFTextStripper().apply { sortByPosition=true }
-                                    for(i in 1..doc.numberOfPages) {
-                                        strip.startPage=i;strip.endPage=i
-                                        arr.put(strip.getText(doc))
-                                    }
-                                    arr
-                                }
+                                PDDocument.load(File(f.parentFile,file)).use(::pdfText)
                             }
                         }.getOrNull()
                     }
@@ -157,7 +167,11 @@ internal object ContentSearch {
                             if(item is TextItem) add(item.text,label,Knowledge.ref(id,p.id,item.bounds))
                             if(item.meta.isNotBlank()) {
                                 val m=Knowledge.meta(item.meta)
-                                add(m.optString("question")+" "+m.optString("answer")+" "+m.optString("reason"),label,Knowledge.ref(id,p.id,item.bounds))
+                                for (kind in Study.Kind.entries) {
+                                    val record = Study.record(m, kind) ?: continue
+                                    add(listOf("question","answer","reason").joinToString(" ") { record.optString(it) },
+                                        kind.label+" · "+label,Knowledge.ref(id,p.id,item.bounds))
+                                }
                             }
                         }
                     }
@@ -175,20 +189,25 @@ internal object ContentSearch {
             addView(query);addView(info);addView(results,-1,(a.resources.displayMetrics.heightPixels*.48f).toInt()) }
         val dlg=AlertDialog.Builder(a).setTitle(if(only==null) "书架全文搜索" else "文档内搜索")
             .setView(box).setPositiveButton("搜索",null).setNegativeButton("关闭",null).show()
-        var generation=0
+        val generation=java.util.concurrent.atomic.AtomicInteger()
+        dlg.setOnDismissListener { generation.incrementAndGet() }
         fun search() {
             val term=query.text.toString().trim()
             if(term.isEmpty())return
-            val g=++generation
+            val g=generation.incrementAndGet()
             info.text="正在更新本地文字索引…";results.adapter=null
             App.bg {
                 val hits=mutableListOf<Pair<String,JSONObject>>()
                 var errors=0
-                for(e in Repo.all().filter { it.type!=EntryType.FOLDER && (only==null || it.id==only) }) {
+                val documents=if(only==null) Repo.all() else listOfNotNull(Repo.getActive(only))
+                for(e in documents) {
+                    if(g!=generation.get()) return@bg
+                    if(e.type==EntryType.FOLDER) continue
                     try {
                         if(only==null && e.name.contains(term,true)) hits.add(e.name to Knowledge.ref(e.id))
                         val rows=indexed(e)
                         for(i in 0 until rows.length()) {
+                            if(g!=generation.get()) return@bg
                             val item=rows.getJSONArray(i);val text=item.getString(0)
                             val at=text.indexOf(term,ignoreCase=true)
                             if(at<0) continue
@@ -198,7 +217,7 @@ internal object ContentSearch {
                     } catch(_:Exception) { errors++ }
                 }
                 App.ui {
-                    if(!dlg.isShowing || g!=generation) return@ui
+                    if(!dlg.isShowing || g!=generation.get()) return@ui
                     info.text="匹配 "+hits.size+" 项"+if(errors>0) " · $errors 份未索引" else ""
                     results.adapter=ArrayAdapter(a,android.R.layout.simple_list_item_1,hits.map { it.first })
                     results.setOnItemClickListener { _,_,i,_->

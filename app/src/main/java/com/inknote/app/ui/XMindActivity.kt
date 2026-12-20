@@ -18,7 +18,6 @@ import android.view.inputmethod.EditorInfo
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import com.inknote.app.App
 import com.inknote.app.R
 import com.inknote.app.data.Exporter
@@ -31,7 +30,7 @@ import com.inknote.app.model.EntryType
 import org.json.JSONObject
 import java.io.File
 
-class XMindActivity : AppCompatActivity() {
+class XMindActivity : AppearanceActivity() {
 
     companion object {
         const val EXTRA_ENTRY_ID = "entry_id"

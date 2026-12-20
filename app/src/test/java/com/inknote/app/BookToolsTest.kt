@@ -193,7 +193,9 @@ class BookToolsTest {
         val c = Robolectric.buildActivity(EditorActivity::class.java,
             Intent(App.instance,EditorActivity::class.java).putExtra(EditorActivity.EXTRA_NOTEBOOK_ID,id)).setup()
         val root = c.get().window.decorView
-        fun click(text:String) = views(root).filterIsInstance<android.widget.TextView>().first { it.isShown && it.text == text }.performClick()
+        fun click(text:String) = views(root).first {
+            it.isShown && (it.contentDescription==text || it is android.widget.TextView && it.text==text)
+        }.performClick()
         val canvas = views(root).filterIsInstance<InkCanvasView>().first()
         assertTrue(click("插入"))
         val popup = EditorActivity::class.java.getDeclaredField("activePopup").run {

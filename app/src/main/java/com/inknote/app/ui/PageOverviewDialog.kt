@@ -50,7 +50,6 @@ class PageOverviewDialog(
     private val thumbCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
-    private val pendingThumbs = HashSet<String>()
     private lateinit var titleView: TextView
     private lateinit var tabAll: TextView
     private lateinit var tabBookmarks: TextView
@@ -58,8 +57,6 @@ class PageOverviewDialog(
     private lateinit var gridLayout: GridLayoutManager
     private lateinit var adapter: PageAdapter
     private var onlyBookmarks = false
-    private var isDragging = false
-    private var pendingRefreshAfterDrag = false
     @Volatile
     private var disposed = false
     var onDialogDismissed: (() -> Unit)? = null
@@ -145,11 +142,6 @@ class PageOverviewDialog(
 
             override fun isLongPressDragEnabled() = !onlyBookmarks
 
-            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
-                super.onSelectedChanged(viewHolder, actionState)
-                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) isDragging = true
-            }
-
             override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder): Boolean {
                 val from = vh.bindingAdapterPosition
                 val to = target.bindingAdapterPosition
@@ -164,14 +156,9 @@ class PageOverviewDialog(
 
             override fun clearView(rv: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
                 super.clearView(rv, viewHolder)
-                isDragging = false
                 if (dragFrom != -1 && dragTo != -1 && dragFrom != dragTo) {
                     callbacks.onMovePage(dragFrom, dragTo)
-                    pendingRefreshAfterDrag = false
                     refresh()
-                } else if (pendingRefreshAfterDrag) {
-                    pendingRefreshAfterDrag = false
-                    adapter.notifyDataSetChanged()
                 }
                 dragFrom = -1; dragTo = -1
             }
@@ -189,7 +176,6 @@ class PageOverviewDialog(
         setOnDismissListener {
             disposed = true
             thumbExec.shutdownNow()
-            pendingThumbs.clear()
             thumbCache.evictAll()
             onDialogDismissed?.invoke()
         }
@@ -237,7 +223,52 @@ class PageOverviewDialog(
             val bmTag: TextView,
             val num: TextView,
             val more: ImageButton,
-        ) : RecyclerView.ViewHolder(container)
+        ) : RecyclerView.ViewHolder(container) {
+            var render: java.util.concurrent.Future<*>? = null
+        }
+
+        override fun onViewRecycled(holder: VH) {
+            holder.render?.cancel(false)
+            holder.render = null
+            holder.img.tag = null
+            holder.img.setImageDrawable(null)
+            super.onViewRecycled(holder)
+        }
+
+        private fun loadPreview(h: VH, page: Page) {
+            val key = "${page.id}_${page.version}"
+            if (h.img.tag == key) return
+            // Don't make visible pages wait behind every page passed during a fling.
+            h.render?.cancel(false)
+            h.render = null
+            h.img.tag = key
+            val cached = thumbCache.get(key)
+            if (cached != null && !cached.isRecycled) {
+                h.img.setImageBitmap(cached)
+                return
+            }
+            h.img.setImageDrawable(ColorDrawable(page.bgColor))
+            if (disposed) return
+            val snap = page.snapshotCopy()
+            try {
+                h.render = thumbExec.submit {
+                    if (disposed) return@submit
+                    val bmp = try { Exporter.renderPageBitmap(snap, dir, pdf, 300) }
+                    catch (_: Exception) { null }
+                    catch (_: OutOfMemoryError) { null }
+                    App.ui {
+                        if (disposed) { bmp?.recycle(); return@ui }
+                        if (bmp != null) thumbCache.put(key, bmp)
+                        if (h.img.tag == key) {
+                            h.render = null
+                            if (bmp != null) h.img.setImageBitmap(bmp) else h.img.tag = null
+                        }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                h.img.tag = null
+            }
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val container = LinearLayout(ctx).apply {
@@ -306,46 +337,7 @@ class PageOverviewDialog(
                 h.bmTag.visibility = View.GONE
             }
 
-            val key = "${page.id}_${page.version}"
-            h.img.tag = key
-            val cached = thumbCache.get(key)
-            if (cached != null && !cached.isRecycled) {
-                h.img.setImageBitmap(cached)
-            } else {
-                h.img.setImageDrawable(ColorDrawable(page.bgColor))
-                if (pendingThumbs.add(key)) {
-                    val snap = page.snapshotCopy()
-                    try {
-                        thumbExec.execute {
-                            if (disposed) {
-                                App.ui { pendingThumbs.remove(key) }
-                                return@execute
-                            }
-                            val bmp = try {
-                                Exporter.renderPageBitmap(snap, dir, pdf, 300)
-                            } catch (_: Throwable) {
-                                null
-                            }
-                            App.ui {
-                                pendingThumbs.remove(key)
-                                if (bmp == null) return@ui
-                                if (disposed) { bmp.recycle(); return@ui }
-                                thumbCache.put(key, bmp)
-                                if (h.img.tag == key) {
-                                    h.img.setImageBitmap(bmp)
-                                } else if (isDragging) {
-                                    pendingRefreshAfterDrag = true
-                                } else {
-                                    val idx = entries.indexOfFirst { "${it.second.id}_${it.second.version}" == key }
-                                    if (idx >= 0) adapter.notifyItemChanged(idx)
-                                }
-                            }
-                        }
-                    } catch (_: RejectedExecutionException) {
-                        pendingThumbs.remove(key)
-                    }
-                }
-            }
+            loadPreview(h, page)
 
             h.frame.setOnClickListener {
                 callbacks.onJumpToPage(realIdx)

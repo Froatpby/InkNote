@@ -109,7 +109,10 @@ internal class ScanSheet(private val host:Activity, private val source:Bitmap, a
                         val output=File.createTempFile("scan_",".png",dest)
                         output.outputStream().use { check(result.compress(Bitmap.CompressFormat.PNG,100,it)) }
                         result.recycle()
-                        App.ui { if(!host.isDestroyed && !host.isFinishing) onSaved(output.name,ow,oh) }
+                        App.ui {
+                            if (!host.isDestroyed && !host.isFinishing) onSaved(output.name, ow, oh)
+                            else output.delete()
+                        }
                     } catch(e:Exception) { App.ui { Toast.makeText(host,"裁剪失败，请调整四角重试",Toast.LENGTH_LONG).show() } }
                 }
             }.show()

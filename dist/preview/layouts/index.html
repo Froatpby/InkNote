@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨记 · 四种工具栏试用</title>
+<style>
+*{box-sizing:border-box}
+:root{font-family:"Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;color:#1b3437;background:#eaf0ef;--brand:#106d66;--hint:#e1f3f0;--ink:#24343e;--line:#dce4e5}
+body{margin:0;padding:0 20px 28px;-webkit-tap-highlight-color:transparent}
+button{border:none;color:inherit;cursor:pointer;background:none;font:inherit;padding:0;display:inline-flex;align-items:center;justify-content:center;flex:none}
+button:focus-visible{outline:2px solid #23857d;outline-offset:-2px}
+button:disabled{opacity:.32;cursor:default}
+svg{display:block;flex:none}
+.ui{max-width:1280px;margin:auto}
+.intro{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:19px 0 14px;flex-wrap:wrap}
+h1{display:flex;align-items:center;font-size:17px;line-height:1.4;margin:0;gap:10px;letter-spacing:.2px}
+.logo{width:32px;height:32px;background:#116e67;border-radius:10px;display:grid;place-items:center;color:white}
+.controls,.tabs,.sw{display:flex;align-items:center;gap:6px}
+.controls button,.sw button{gap:6px;padding:8px 11px;border:1px solid #cddbd9;background:rgba(255,255,255,.7);border-radius:9px;font-size:13px}
+.controls button:hover,.sw button:hover{background:white}
+.controls button[aria-pressed="true"],.sw button[aria-pressed="true"]{color:#fff;background:var(--brand);border-color:var(--brand)}
+.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.tabs button{border:1px solid #d1deda;background:#f8fbfa;color:#254548;border-radius:12px;padding:11px 14px;justify-content:flex-start;gap:12px;text-align:left}
+.tabs button[aria-pressed="true"]{border-color:var(--brand);color:#fff;background:var(--brand)}
+.tabs button>svg{opacity:.94}
+.tabs strong{display:block;font-weight:600;font-size:15px}
+.tabs span{display:block;font-size:12px;margin-top:3px;opacity:.83}
+.info{min-height:50px;display:flex;align-items:center;gap:10px;justify-content:space-between}
+#desc{font-size:13px;color:#365758;line-height:1.65;max-width:75%;padding:8px 0}
+.sw button{padding:5px 10px}
+#frame{margin:auto;position:relative;overflow:hidden;border-radius:13px;box-shadow:0 4px 24px #1a4c4720,0 0 0 1px #8ea9a544;max-width:100%}
+#app{width:1120px;height:787px;position:relative;background:#edf0f2;transform-origin:left top;isolation:isolate;color:var(--ink);overflow:hidden;user-select:none;-webkit-user-select:none}
+.doc,.tools,.group,.trio,.pens,.colors,.sizes,.trail,.identity,.filebar,.float,.hist,.switches{display:flex;align-items:center;flex:none}
+.doc,.tools{width:100%;color:var(--ink);background:white;border-bottom:1px solid var(--line);position:relative;z-index:3}
+.doc{height:50px;padding:0 12px 0 6px;justify-content:space-between}
+.identity .name{font-size:16px;font-weight:600;letter-spacing:.1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:225px;padding:0 7px 0 2px}
+.doc .identity button[data-id=sync]{color:#67807e}
+.btn{width:46px;height:46px;position:relative;isolation:isolate;touch-action:manipulation}
+.btn:before{content:"";position:absolute;inset:4px;border-radius:10px;z-index:-1}
+.doc .btn{height:46px;width:46px}
+.btn svg{width:22px;height:22px}
+.doc .btn svg{width:21px;height:21px}
+svg.glyph{fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.btn[data-id="back"] svg{width:23px;height:23px}
+.btn[data-id="sync"] svg{width:20px;height:20px}
+.btn[data-id="touch"] svg,.btn[data-id="stylus"] svg{width:26px;height:24px}
+@media (hover:hover){.btn:enabled:hover:before{background:#edf4f4}.btn:enabled:hover{color:#0e6c65}}
+.btn:active:enabled{transform:scale(.94)}
+.btn.active:before,.btn.active:enabled:hover:before{background:var(--hint);box-shadow:inset 0 0 0 1px #afd8d1}
+.btn.active{color:var(--brand)}
+.rule{height:22px;width:1px;margin:0 10px;background:#d7e0e2;flex:none}
+.doc .rule{height:18px;margin:0 10px}
+.tools{height:56px;justify-content:center;box-shadow:0 2px 4px #20344406}
+.trio{background:#edf3f3;color:#233f42;box-shadow:inset 0 0 0 1px #d9e4e4;border-radius:14px;padding:0 2px}
+.trio .btn{width:49px;height:46px}
+.trio .btn:before{inset:4px 3px}
+.trio .btn svg{width:23px;height:23px}
+.trio .btn.active,.trio .btn.active:hover{color:white}
+.trio .btn.active:before,.trio .btn.active:enabled:hover:before{background:var(--brand);box-shadow:0 2px 4px #106d6626}
+.trio .btn:enabled:not(.active):hover:before{background:#dae9e6}
+.pens .btn svg,.float .pens .btn svg,.rail .pens .btn svg{width:27px;height:30px}
+.pens .btn[data-id=eraser] svg,.pens .btn[data-id=tape] svg{width:25px}
+.pens .btn[data-id=text] svg,.pens .btn[data-id=case] svg,.pens .btn[data-id=photo] svg{width:22px}
+.pens .btn.active:before{background:#def2ee;border:0}
+.colors .btn,.sizes .btn{width:38px}
+.colors .btn[data-id=palette]{width:42px}
+.colors .btn:before,.sizes .btn:before{border-radius:50%;inset:6px 2px}
+.dot{width:19px;height:19px;display:block;border-radius:50%;background:var(--tone);position:relative}
+.current .dot{outline:1.7px solid var(--tone);outline-offset:2.5px}
+.sizes .dot{background:#233743;width:var(--diam);height:var(--diam)}
+.sizes .current .dot{outline:none}
+.sizes .current:before{background:#dff2ef;box-shadow:inset 0 0 0 1.4px #3b8b84;inset:9px 5px}
+#app[data-layout=B] .doc{height:58px}
+#app[data-layout=B] .name{max-width:150px}
+.doc>.trio .btn{height:42px;width:49px}
+.doc>.trio .btn svg{height:22px;width:22px}
+#app[data-layout=B] .tools{height:auto;width:auto;border:0;box-shadow:none}
+#app[data-layout=B] .tools .rule{margin:0 9px;height:22px}
+#app[data-layout=B] .trio .btn svg{width:23px;height:23px}
+.rail{position:absolute;z-index:4;left:12px;top:50%;transform:translateY(-46%);display:flex;flex-direction:column;align-items:center;padding:8px 6px;border-radius:19px}
+.rail,.float,.pop{background:white;border:1px solid #d8e1e4;box-shadow:0 5px 16px #233e4917,0 1px 3px #1123260c}
+.rail .trio,.rail .pens,.rail .colors,.rail .sizes{flex-direction:column}
+.rail .trio{padding:2px 0}
+.rail .trio .btn,.rail .btn{width:46px;height:46px}
+.rail .colors .btn,.rail .sizes .btn{height:40px;width:46px}
+.rail .colors .btn:before,.rail .sizes .btn:before{inset:4px 7px}
+.rail .rule{height:1px;width:26px;margin:8px 0}
+.rail.right{left:auto;right:12px}
+.float{position:absolute;border-radius:20px;z-index:4;padding:7px 9px 7px 1px;box-shadow:0 7px 24px #17333e22,0 1px 4px #17333e10}
+.grip{color:#869a9f;cursor:grab;touch-action:none;height:46px;width:32px}
+.grip:active{cursor:grabbing}
+.desk{position:absolute;bottom:0;left:0;right:0;background:#e9edee;display:flex;z-index:1}
+.pane{position:relative;flex:1;overflow:hidden;min-width:0;height:100%;touch-action:none}
+.pane+.pane{border-left:8px solid #d9e1e3}
+.pane+.pane:before{content:"";position:absolute;left:0;top:0;bottom:0;width:1px;background:#cbd7d9}
+.paper{position:absolute;top:12px;left:50%;width:794px;min-height:100%;transform:translateX(-50%);background:white;box-shadow:0 0 0 1px #d7dfe2,0 2px 4px #18363a0c;overflow:hidden}
+.pane.grid .paper{background-color:white;background-image:radial-gradient(#d5dfe2 .95px,transparent 1.05px);background-size:20px 20px}
+.paper svg.page{width:100%;height:auto;display:block}
+.dual .paper{width:calc(100% - 24px)}
+.dual.railLeft .pane:first-child{margin-left:72px}
+.dual.railRight .pane:last-child{margin-right:72px}
+.note{position:absolute;right:15px;bottom:14px;display:flex;align-items:center;gap:14px;height:36px;padding:0 12px;border:1px solid #dbe3e7;background:#fffffff2;box-shadow:0 2px 7px #2441480a;border-radius:24px;font-size:12px;font-weight:600;z-index:2;color:#405157}
+.note svg{height:16px;width:16px}
+#app[data-action=hand] .desk{cursor:grab}#app[data-action=hand] .desk:active{cursor:grabbing}
+#app:not([data-action=hand]) .desk{cursor:crosshair}
+#app[data-action=lasso] .pane:first-child .selectShape,#app[data-action=crop] .pane:first-child .captureShape{display:inline}
+.selectShape,.captureShape{display:none}
+.overlay{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.pop{position:absolute;padding:7px;z-index:6;border-radius:16px;display:flex;gap:1px;max-width:380px;flex-wrap:wrap}
+.pop:empty,.hint:empty{display:none}
+.pop .btn{width:46px;height:46px}
+.hint{position:absolute;z-index:9;pointer-events:none;color:#fff;font-size:14px;white-space:nowrap;padding:8px 13px;background:#213c42f2;border-radius:9px;box-shadow:0 4px 10px #18333816}
+.foot{font-size:12.5px;line-height:1.85;color:#4e676a;padding:13px 0 6px}
+#legend{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:0 0 6px}
+#legend span{display:inline-flex;gap:6px;align-items:center;font-size:13px;color:#213f43}
+.foot svg{height:19px;width:19px}
+.refs{font-size:12px;padding-top:12px;display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;color:#607879}
+.refs a{color:#21685f;text-underline-offset:3px}
+[hidden]{display:none!important}
+body.actual{padding:0;background:#e0e7e7;overflow:hidden}
+.actual .ui{max-width:none}
+.actual #frame{border-radius:0;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%)}
+.actual .tabs,.actual .info,.actual .foot,.actual h1,.actual .controls button:not(#actual){display:none}
+.actual .intro{margin:0}
+.actual #actual{position:fixed;z-index:10;bottom:12px;left:14px;box-shadow:0 2px 8px #18333818;color:#155f5b;font-size:12px;background:white}
+body.shot{width:1120px;margin:0;padding:0}
+.shot #frame{margin:0;box-shadow:none;border-radius:0;width:1120px!important;height:787px!important}
+.shot .ui,.shot #app{max-width:none;transform:none!important}
+.shot .intro,.shot .tabs,.shot .info,.shot .foot{display:none}
+@media(max-width:810px){body{padding:0 12px 20px}.tabs{gap:5px}.tabs button{padding:10px 5px;justify-content:center;border-radius:9px;gap:5px}.tabs svg{display:none}.tabs strong{font-size:13px}.tabs span{display:none}.intro{margin:11px 0}.info{font-size:12px}#desc{font-size:12px}.controls button,.sw button{font-size:12px;padding:6px 8px}.controls{gap:4px}.controls button svg{width:16px}#legend{gap:9px}}
+</style>
+</head>
+<body>
+<main class="ui">
+<header class="intro"><h1><span class="logo" id="logo"></span>墨记 · 工具栏试用</h1>
+<div class="controls"><button id="dual">分屏</button><button id="mirror" hidden>换到右侧</button><button id="actual">原比例试用</button><button id="reset">重置演示</button></div></header>
+<nav class="tabs" id="tabs" aria-label="选择布局"></nav>
+<section class="info"><div id="desc"></div><div class="sw"><button id="write">书写</button><button id="browse">浏览</button></div></section>
+<section id="frame"><div id="app"></div></section>
+<div class="foot">
+<div id="legend"></div>
+点图标切换工具，长按或悬停查看名称。点色点或笔宽可回到书写，收起笔栏时仍能用套索、浏览和摘录。试写只留在本页，套索和摘录仅展示选框，文档菜单仅示意位置。
+<div class="refs">参考资料
+<a href="https://support.goodnotes.com/hc/en-us/articles/8900755183631-Customize-the-toolbar" target="_blank" rel="noopener">Goodnotes · 固定套索</a>
+<a href="https://support.microsoft.com/en-us/onenote/onenote-for-ipad-or-iphone-help-and-learning/lasso-select-ink-strokes-in-onenote-for-ipad-or-iphone" target="_blank" rel="noopener">OneNote · 绘图工具</a>
+<a href="https://support.flexcil.com/hc/en-us/articles/8164459936537-Pen-toolbar" target="_blank" rel="noopener">Flexcil · 横竖笔栏</a>
+<a href="https://support.gingerlabs.com/en-us/articles/16300108-getting-started-with-notability" target="_blank" rel="noopener">Notability · 移动工具箱</a>
+</div></div></main>
+<script>
+'use strict';
+const $=q=>document.querySelector(q);
+const app=$('#app'), frame=$('#frame');
+const layouts={
+ A:['固定双栏','文档在上，工具在下','试着来回点钢笔和套索。三件常用工具固定在笔旁，颜色与笔宽一直留在右侧。'],
+ B:['紧凑单栏','给纸面多留一行','只用一行。钢笔、荧光笔和橡皮直接显示，其他笔在笔盒中，文档操作收进右端的更多菜单。'],
+ C:['侧边竖栏','常用工具靠近手边','上方只留文档操作。试试换边，比较哪只手切工具更方便。分屏时竖栏独占一小段宽度。'],
+ D:['可移浮栏','拖到题目附近','按住左端六个小点拖动工具栏。可以贴近正在写的行，遇到遮挡时需要移开。']
+};
+const words={back:'返回书架',add:'新建或打开笔记',sync:'同步',file:'文件',insert:'插入',pages:'页面',read:'阅读',study:'学习与错题本',split:'分屏',settings:'设置',more:'更多文档操作',fold:'收起笔栏',expand:'展开笔栏',undo:'撤销',redo:'重做',lasso:'套索',hand:'浏览',crop:'摘录',pen:'钢笔',marker:'荧光笔',eraser:'橡皮',pencil:'铅笔',ball:'圆珠笔',tape:'胶带',text:'文字',photo:'图片',case:'笔盒',palette:'更多颜色',touch:'手指和手写笔',stylus:'仅手写笔',width:'笔画粗细',grip:'拖动浮栏',mark:'书签',swap:'切换竖栏位置',search:'搜索',laser:'激光笔'};
+const paths={
+ back:'M20 12H4m7-7-7 7 7 7',add:'M4 12h16M12 4v16',
+ sync:'M6 17.8a4.7 4.7 0 0 1-.7-9.3 6.8 6.8 0 0 1 13.2 1.3 4.2 4.2 0 0 1-.7 8.2M8.7 14.9l2.5 2.4 4.8-5.1',
+ file:'M2.5 7v-1A1.8 1.8 0 0 1 4.3 4h5l2.3 2.6h8.1A1.8 1.8 0 0 1 21.5 8.4V18a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2zM3 10h18',
+ insert:'M8 3h8q5 0 5 5v8q0 5-5 5H8q-5 0-5-5V8q0-5 5-5ZM7.8 12h8.4M12 7.8v8.4',
+ pages:'M4 3h5q1 0 1 1v5q0 1-1 1H4q-1 0-1-1V4q0-1 1-1ZM15 3h5q1 0 1 1v5q0 1-1 1h-5q-1 0-1-1V4q0-1 1-1ZM4 14h5q1 0 1 1v5q0 1-1 1H4q-1 0-1-1v-5q0-1 1-1ZM15 14h5q1 0 1 1v5q0 1-1 1h-5q-1 0-1-1v-5q0-1 1-1Z',
+ read:'M2 5q5-2 10 1 5-3 10-1v14q-5-2-10 1-5-3-10-1zM12 6v14',
+ study:'M2 9l10-5 10 5-10 5zM6 11.2V17q6 4.6 12 0v-5.8M22 9v7',
+ split:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM12 4v16',
+ settings:'M9.4 4.6 10.1 2h3.8l.7 2.6 2.4 1.3 2.6-.5 1.9 3.2-1.8 2.1v2.6l1.8 2.1-1.9 3.2-2.6-.5-2.4 1.3-.7 2.6h-3.8l-.7-2.6L7 18.1l-2.6.5-1.9-3.2 1.8-2.1v-2.6L2.5 8.6l1.9-3.2 2.6.5Z M15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0',
+ fold:'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM2 9h20M9 16l3-3 3 3',
+ expand:'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM2 9h20M9 13l3 3 3-3',
+ undo:'M9 5 3 11l6 6M4 11h10q6.5 0 6.5 7.5',redo:'M15 5l6 6-6 6M20 11H10q-6.5 0-6.5 7.5',
+ hand:'M8 12V5.7a1.55 1.55 0 0 1 3.1 0v5.1-7.2a1.55 1.55 0 0 1 3.1 0v7.2-5.3a1.55 1.55 0 0 1 3.1 0v6.2-3.3a1.55 1.55 0 0 1 3.1 0v6.4c0 4.4-2.5 7-6.6 7h-1.4c-2.2 0-3.9-.8-5.1-2.4l-4.2-6a1.65 1.65 0 0 1 2.45-2.15L8 13.6z',
+ crop:'M6 2.5v13a2.5 2.5 0 0 0 2.5 2.5h13M2.5 6H15M18 9v12.5M10 14l11-11',
+ text:'M4 7V4h16v3M12 4v16M8 20h8',
+ case:'M5 5h14q3 0 3 3v8q0 3-3 3H5q-3 0-3-3V8q0-3 3-3ZM7 9v6m5-6v6m5-6v6',
+ photo:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 17l5-5 3 3 4-5 6 7M9 8.5A1 1 0 1 1 7 8.5 1 1 0 1 1 9 8.5',
+ palette:'M12 3a9 9 0 1 0 0 18c3.5 0 .3-4.2 3.4-5h2c2 0 3.6-1.6 3.6-4.2A9 9 0 0 0 12 3ZM7 13v.2m1-4.6v.2m4-2v.2m4.4 1.7v.2',
+ touch:'M6 21l-4-6a1.3 1.3 0 0 1 2-1.6l2 2V7a1.5 1.5 0 0 1 3 0v5l4 1.4q1.4.5.8 2.6L12 21ZM3.4 9a4.6 4.6 0 1 1 8.3 0M16 20l.1-4L21 4q.6-1 1.6-.6l.7.3q1 .5.5 1.5l-5 12zM16.3 16l2.6 1',
+ stylus:'M12 2 3 6v6q1 7 9 10 8-3 9-10V6ZM8 12l3 3 5-6',
+ mark:'M6 21V5q0-2 2-2h8q2 0 2 2v16l-6-4z',
+ swap:'M3 8h17l-4-4M21 16H4l4 4',search:'M17 10a7 7 0 1 0-14 0 7 7 0 0 0 14 0M15 15l6 6',
+ laser:'M4 20l10-10 2 2L6 22ZM15 4V2m5 6h2m-4-2 3-3',left:'M14 6l-6 6 6 6',right:'M10 6l6 6-6 6',
+ A:'M3 3h18v18H3zM3 8h18M3 12h18',B:'M3 3h18v18H3zM3 9h18',C:'M3 3h18v18H3zM9 3v18',D:'M3 3h18v18H3zM7 9h10v5H7z'
+};
+const colors=['#243342','#2666da','#d33d47','#118472','#8d56cb','#ef991c','#b23e8e','#758597'];
+const colorNames=['墨黑','蓝色','红色','松绿','紫色','橙色','玫红','灰色'];
+const widths=[1.5,3,6];
+const qs=new URLSearchParams(location.search);
+let primary='pen';
+let layout=qs.get('layout')||'A', tool=qs.get('tool')||'hand',ink=0,weight=1,dual=qs.has('dual'),mirror=false,folded=false,stylus=false;
+let dock={x:0,y:0},drawn=[],future=[],pageShift=[0,0],lastPen='pen',scale=1;
+if(!layouts[layout])layout='A';
+if(!['lasso','crop','hand','pen'].includes(tool))tool='hand';
+if(qs.has('shot'))document.body.classList.add('shot');
+const penSet=['pen','ball','marker','pencil'];
+function glyph(k,size=22){
+ const c=colors[ink],custom={
+ lasso:'<ellipse cx="12" cy="9.4" rx="9.4" ry="6.5" stroke-dasharray="3.4 3.1"/><path d="M9 15.5c-3.5 2.4 1.2 4.1-1.2 6.3"/>',
+ more:'<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></g>',
+ grip:'<path stroke-dasharray=".1 4.9" stroke-width="2.6" d="M9 7v11M15 7v11"/>',
+ pen:'<path fill="'+c+'" d="M7 16h10l1.5 9h-13Z"/><path d="m12 .3 5.2 9-2.3 6H9L6.8 9.2Z" fill="#fff"/><path d="M12 1v7"/><circle cx="12" cy="9" r="1.05" fill="'+c+'"/><path d="M7.5 14h9v3h-9Z" fill="#aabdc3"/>',
+ marker:'<path d="M7 8V3l10-3v8" fill="#ffcf34"/><path d="M5.2 13 7 8h10l1.8 5V25H5.2Z" fill="#ffeb62"/><path d="M5 11.5h14v3H5Z" fill="#fff"/><path stroke="white" d="M8 17v6"/>',
+ pencil:'<path d="m8 9 4-9 4 9v16H8Z" fill="#f6d09a"/><path d="M8 9h8v16H8Z" fill="#647685"/><path d="M12 10v14M11 4l1-3 1 3Z"/>',
+ ball:'<path d="M8.5 9 12 1l3.5 8v16h-7Z" fill="#fff"/><path d="M8 11h8v13H8Z" fill="'+c+'"/><path d="M10 8h4M15 12v8" stroke="#98aeb6"/>',
+ eraser:'<g transform="rotate(36 12 12)"><rect x="5.6" y="2.6" width="12.8" height="18.8" rx="3" fill="#f8a8a9"/><path d="M5.6 11V5.6q0-3 3-3h6.8q3 0 3 3V11Z" fill="#e5ebef"/><path d="M6 10h12"/></g>',
+ tape:'<g transform="rotate(-24 12 12)"><rect x="2" y="6.5" width="20" height="11" rx="2.4" fill="#ffb842"/><path d="M10 7.4 5.2 16.5M16 7.4l-4.8 9.1M20.6 9l-4 7.5" stroke="white" stroke-width="1.5"/></g>',
+ width:'<path d="M4 6h16" stroke-width="1.5"/><path d="M4 12h16" stroke-width="2.7"/><path d="M4 19h16" stroke-width="4.2"/>'
+ };
+ let graphic=custom[k]||'<path d="'+(paths[k]||paths.more)+'"/>';
+ const pen=penSet.includes(k);
+ return '<svg aria-hidden="true" class="glyph" width="'+size+'" height="'+size+'" viewBox="'+(pen?'0 -1 24 27':k==='touch'?'0 0 26 24':'0 0 24 24')+'">'+(pen?'<g stroke-width="1.28">'+graphic+'</g>':graphic)+'</svg>';
+}
+function btn(key,extra=''){
+ const color=/^c\d$/.test(key),width=/^w\d$/.test(key),i=Number(key.slice(1));
+ const label=color?colorNames[i]:width?['细笔','中笔','粗笔'][i]:words[key];
+ const shape=color?'<i class="dot" style="--tone:'+colors[i]+'"></i>':width?'<i class="dot" style="--diam:'+ [5,9,14][i]+'px"></i>':glyph(key);
+ const cur=color&&ink===i||width&&weight===i,active=key===tool||key==='split'&&dual;
+ const disabled=key==='undo'&&!drawn.length||key==='redo'&&!future.length;
+ return '<button class="btn '+extra+(active?' active':'')+(cur?' current':'')+'" aria-label="'+label+'" data-id="'+key+'" '+(disabled?'disabled ':'')+'aria-pressed="'+!!(cur||active)+'">'+shape+'</button>';
+}
+const row=(cl,keys)=>'<div class="'+cl+'">'+keys.map(k=>btn(k)).join('')+'</div>';
+const rule='<i class="rule"></i>';
+const trio=()=>row('trio',['lasso','hand','crop']);
+const hist=()=>row('hist',['undo','redo']);
+const pens=(full=false)=>row('pens',full?['pen','marker','eraser','pencil','ball','tape','text','case']:[primary,'marker','eraser','case']);
+function swatches(n,plus=false){
+ let set=Array.from({length:n},(_,i)=>'c'+i);
+ if(ink>=n)set[n-1]='c'+ink;
+ return row('colors',plus?[...set,'palette']:set);
+}
+function controls(){
+ let compact=layout==='B',side=layout==='C',fly=layout==='D';
+ const identity='<div class="identity">'+btn('back')+'<div class="name">高等数学 · 微积分</div>'+(compact?'':btn('add')+btn('sync'))+'</div>';
+ const buttons=btn('split')+btn(folded?'expand':'fold')+btn('settings');
+ const special=fly||side;
+ const docActions='<div class="trail">'+(special||folded?hist()+rule:'')+row('filebar',['file','insert','pages','read','study'])+rule+buttons+'</div>';
+ if(compact){
+  return '<div class="doc">'+identity+'<div class="tools">'+hist()+rule+trio()+rule+pens()+rule+swatches(3)+btn('width')+'</div>'+row('trail',['pages','split','more'])+'</div>';
+ }
+ const header='<div class="doc">'+identity+(folded?trio():'')+docActions+'</div>';
+ if(folded)return header;
+ if(side)return header+'<div class="rail '+(mirror?'right':'')+'">'+trio()+rule+pens()+rule+swatches(3)+btn('width')+'</div>';
+ if(fly)return header+'<div class="float">'+btn('grip','grip')+trio()+rule+pens()+rule+swatches(3)+btn('width')+'</div>';
+ return header+'<div class="tools">'+hist()+rule+trio()+rule+pens(true)+rule+swatches(5,true)+rule+row('sizes',['w0','w1','w2'])+rule+btn(stylus?'stylus':'touch')+'</div>';
+}
+function paperOffset(){return layout==='D'&&!folded?104:0}
+function lesson(second){
+ const top=paperOffset();
+ const page= second?
+ '<text x="66" y="76" font-size="31" font-weight="600">随堂笔记</text><text x="66" y="132" fill="#126c64" font-size="19">01　判断单调性</text><text x="66" y="185" font-size="20">先求导，再由导数的正负确定增减区间。</text><path d="M66 216H711" stroke="#d1d9dc"/><text x="66" y="272" fill="#126c64" font-size="19">02　易错点</text><text x="66" y="323" font-size="20">驻点不一定是极值点。</text><g transform="translate(158 391)" stroke="#17635f" fill="none" stroke-width="3" stroke-linecap="round"><path d="M0 34Q12 45 18 18L29 -5M6 8Q27 2 33 7M47 2q-17 14-1 39m17-32 15 21M59 29q17-24 26-19M93 1q21 15 0 40M124 16h23m-23 9h23M167 9l21 23m-19-2q12-21 25-21m6-9q11-7 10 1-6 3-2 5 8 5-5 6"/></g>':
+ '<text x="68" y="61" font-size="15" letter-spacing="2" font-weight="600" fill="#106d66">第三章　导数的应用</text>'+
+ '<text x="66" y="116" font-size="33" font-weight="600">函数的单调性与极值</text>'+
+ '<text x="68" y="169" font-size="20">例　求函数</text><text x="184" y="169" font-family="Cambria,serif" font-style="italic" font-size="25">f (x) = x³ − 3x</text><text x="336" y="169" font-size="20">的单调区间和极值。</text>'+
+ '<path d="M68 204H726" stroke="#d9e0e2"/><text x="68" y="253" font-size="19" font-weight="600" fill="#126c64">01　求导并找出驻点</text>'+
+ '<path d="M70 300 Q208 297 294 301" stroke="#ffe484" opacity=".7" stroke-width="19" stroke-linecap="round" fill="none"/>'+
+ '<text x="69" y="306" font-family="Cambria,serif" font-size="25" font-style="italic">f ′(x) = 3x² − 3 = 0</text>'+
+ '<text x="68" y="355" font-size="19">解得两个驻点</text><text x="208" y="355" font-family="Cambria,serif" font-style="italic" font-size="24">x = −1, 1</text><text x="296" y="355" font-size="19">。</text>'+
+ '<text x="68" y="424" font-size="19" font-weight="600" fill="#126c64">02　观察导数的符号</text>'+
+ '<text x="68" y="473" font-size="19">在两个驻点之间，函数递减。</text>'+
+ '<text x="68" y="519" font-size="19">在两侧区间，函数递增。</text>'+
+ '<g transform="translate(560 374)"><g stroke="#a3b4bc" stroke-width="1.3" fill="none"><path d="M-151 0H157l-7-4m7 4-7 4M0 141V-142l-4 7m4-7 4 7"/><path d="M-65 0v-76H0M65 0v76H0" stroke-dasharray="4 5"/></g>'+
+ '<g font-family="Cambria,serif" font-size="17" fill="#455d6b"><text x="-82" y="21">−1</text><text x="66" y="-8">1</text><text x="-17" y="-70">2</text><text x="-28" y="81">−2</text><text x="148" y="21" font-style="italic">x</text><text x="10" y="-129" font-style="italic">y</text></g>'+
+ '<path d="M-138 122 C-114 -18 -89 -76 -65 -76 S-22 -40 0 0 S43 76 65 76 S114 18 138 -122" stroke="#157b73" stroke-width="3.3" stroke-linecap="round" fill="none"/><g fill="#14756f"><circle cx="-65" cy="-76" r="4.7"/><circle cx="65" cy="76" r="4.7"/></g></g>'+
+ '<g font-size="18"><text x="68" y="609" fill="#126c64" font-size="19" font-weight="600">03　写出结论</text><text x="68" y="658">当 x = −1 时，极大值为 2。 当 x = 1 时，极小值为 −2。</text></g>'+
+ '<path class="selectShape" d="M65 276C104 262 288 252 314 282S311 331 239 332C145 334 48 333 49 304Q49 281 73 275" fill="#22746e0d" stroke="#0b756d" stroke-dasharray="7 5" stroke-width="2.1"/>'+
+ '<g class="captureShape" stroke="#106d66" stroke-width="2" fill="white"><rect x="386" y="213" width="354" height="330" rx="3" stroke-dasharray="8 5" fill="#157a7309"/>'+[[386,213],[740,213],[386,543],[740,543]].map(p=>'<circle cx="'+p[0]+'" cy="'+p[1]+'" r="6"/>').join('')+'</g>';
+ return '<div class="pane '+(second?'grid':'')+'" data-page="'+(second?1:0)+'"><div class="paper" style="margin-top:'+pageShift[second?1:0]+'px"><svg class="page" viewBox="0 0 794 1190" fill="#243742"><g transform="translate(0 '+top+')">'+page+'</g></svg><svg class="overlay"></svg></div></div>';
+}
+const submenus={
+ more:['file','insert','read','study','add','sync','settings', 'touch'],
+ case:['pen','marker','eraser','pencil','ball','tape','laser','text','photo','palette','width','touch'],
+ palette:colors.map((_,i)=>'c'+i),width:['w0','w1','w2','palette'],
+ insert:['photo','text','add','crop'],file:['sync','add','settings'],read:['search','hand'],pages:['pages','mark','add']
+};
+let timer=0,hoverTimer=0,holdTimer=0,lastHeld=null,opened='';
+function clearHint(){clearTimeout(timer);clearTimeout(hoverTimer);const h=$('.hint');if(h)h.textContent=''}
+function pos(el,anchor) {
+ const a=anchor.getBoundingClientRect(),b=app.getBoundingClientRect();
+ const x=(a.x+a.width/2-b.x)/scale, y=(a.bottom-b.y)/scale;
+ const h=el.offsetHeight,w=el.offsetWidth;
+ el.style.left=Math.max(7,Math.min(1113-w,x-w/2))+'px';
+ el.style.top=(y+h+12<787?y+6:(a.top-b.y)/scale-h-6)+'px';
+}
+function hint(button,text,ms=1450){
+ clearHint();const h=$('.hint');h.textContent=text;pos(h,button);timer=setTimeout(clearHint,ms);
+}
+function adjust(){
+ scale=document.body.classList.contains('shot')?1:Math.min($('.ui').clientWidth/1120,Math.max(0.92,(innerHeight-195)/787),1.35);
+ if(document.body.classList.contains('actual'))scale=Math.min(innerWidth/1120,innerHeight/787);
+ frame.style.width=1120*scale+'px';frame.style.height=787*scale+'px';app.style.transform='scale('+scale+')';
+}
+function pad(){
+ const f=$('.float');if(!f)return;
+ dock.x=Math.max(8,Math.min(1112-f.offsetWidth,dock.x||((1120-f.offsetWidth)/2)));
+ dock.y=Math.max(55,Math.min(779-f.offsetHeight,dock.y||68));
+ f.style.left=dock.x+'px';f.style.top=dock.y+'px';
+}
+function render(){
+ if(tool==='pencil'||tool==='ball'||tool==='pen')primary=tool;
+ clearHint();opened='';app.dataset.layout=layout;app.dataset.action=tool;
+ const deskTop=layout==='A'&&!folded?106:layout==='B'?58:50;
+ app.innerHTML=controls()+'<div class="desk '+(dual?'dual ':'')+(layout==='C'&&!folded?(mirror?'railRight':'railLeft'):'')+'" style="top:'+deskTop+'px">'+lesson(false)+(dual?lesson(true):'')+'</div>'+
+ '<div class="note">'+glyph('mark')+glyph('left')+'3 / 12'+glyph('right')+'</div><div class="pop"></div><div class="hint" role="status"></div>';
+ $('#tabs').innerHTML=Object.keys(layouts).map(k=>'<button data-opt="'+k+'" aria-pressed="'+(k===layout)+'">'+glyph(k,24)+'<div><strong>'+k+'　'+layouts[k][0]+'</strong><span>'+layouts[k][1]+'</span></div></button>').join('');
+ $('#desc').textContent=layouts[layout][2];
+ $('#mirror').hidden=layout!=='C';$('#mirror').textContent=mirror?'换到左侧':'换到右侧';
+ $('#dual').setAttribute('aria-pressed',dual);$('#dual').innerHTML=glyph('split',17)+(dual?'返回单页':'分屏预览');
+ $('#write').setAttribute('aria-pressed',penSet.includes(tool));$('#browse').setAttribute('aria-pressed',tool==='hand');
+ $('#legend').innerHTML=['lasso','hand','crop','pen','marker','eraser','case','split'].map(k=>'<span>'+glyph(k,17)+words[k]+'</span>').join('');
+ adjust();pad();paint();
+}
+function paint(){
+ for(const panel of document.querySelectorAll('.pane')){
+  const svg=panel.querySelector('.overlay');
+  const factor=svg.parentElement.offsetWidth/794;
+  svg.innerHTML='<g transform="scale('+factor+') translate(0 '+paperOffset()+')">'+drawn.filter(s=>s.page===panel.dataset.page).map(s=>'<path d="'+s.d+'" fill="none" stroke="'+s.c+'" stroke-linecap="round" stroke-linejoin="round" opacity="'+s.alpha+'" stroke-width="'+s.w+'"/>').join('')+'</g>';
+ }
+ for(const b of app.querySelectorAll('[data-id="undo"],[data-id="redo"]'))b.disabled=b.dataset.id==='undo'?!drawn.length:!future.length;
+}
+function act(b){
+ const key=b.dataset.id;
+ if(!key||key==='grip')return;
+ clearHint();const pop=$('.pop');
+ if(submenus[key]&&!(key==='pages'&&b.closest('.pop'))){
+  if(opened===key){pop.innerHTML='';opened='';return}
+  const anchor=b.closest('.pop')?app.querySelector('[data-id="'+opened+'"]')||app.querySelector('.btn'):b;
+  opened=key;
+  pop.innerHTML=submenus[key].map(k=>btn(k==='touch'&&stylus?'stylus':k)).join('');
+  pos(pop,anchor);return;
+ }
+ if(/^c\d$/.test(key)){ink=+key[1];tool=lastPen}
+ else if(/^w\d$/.test(key)){weight=+key[1];tool=lastPen}
+ else if(['pen','pencil','ball','marker','lasso','hand','crop','eraser','laser','tape'].includes(key)){
+  if(key==='crop'&&tool==='crop')tool=lastPen;else tool=key;
+  if(penSet.includes(tool))lastPen=tool;
+  if(['pen','pencil','ball','tape','laser'].includes(tool))primary=tool;
+ }else if(key==='undo'){if(drawn.length)future.push(drawn.pop())}
+ else if(key==='redo'){if(future.length)drawn.push(future.pop())}
+ else if(key==='fold'||key==='expand')folded=!folded;
+ else if(key==='touch'||key==='stylus')stylus=!stylus;
+ else if(key==='split')dual=!dual;
+ else {hint(b,words[key]+' · 位置示意');return}
+ render();
+}
+app.addEventListener('contextmenu',e=>e.preventDefault());
+app.addEventListener('pointerover',e=>{
+ if(e.pointerType!=='mouse')return;
+ const b=e.target.closest('.btn');if(!b||b.contains(e.relatedTarget))return;
+ clearTimeout(hoverTimer);hoverTimer=setTimeout(()=>hint(b,b.getAttribute('aria-label')),380);
+});
+app.addEventListener('pointerout',e=>{const b=e.target.closest('.btn');if(b&&!b.contains(e.relatedTarget))clearHint()});
+app.addEventListener('click',e=>{
+ const b=e.target.closest('.btn');
+ if(b&&b===lastHeld){lastHeld=null;return}
+ if(b)act(b);
+});
+let drag=null;
+app.addEventListener('pointerdown',e=>{
+ clearHint();clearTimeout(holdTimer);lastHeld=null;
+ if(e.button!==0||!e.isPrimary)return;
+ const b=e.target.closest('.btn'),pane=e.target.closest('.pane');
+ if(b&&b.dataset.id!=='grip'){
+  holdTimer=setTimeout(()=>{lastHeld=b;hint(b,b.getAttribute('aria-label'))},440);return
+ }
+ if(opened){$('.pop').innerHTML='';opened='';return}
+ if(b){drag={type:'dock',x:e.clientX,y:e.clientY,ox:dock.x,oy:dock.y}}
+ else if(pane){
+  const page=pane.dataset.page;
+  if(tool==='hand')drag={type:'pan',y:e.clientY,page,top:pageShift[+page]};
+  else if(tool==='eraser'){
+   const idx=drawn.findLastIndex(s=>s.page===page);
+   if(idx>=0){future.push(drawn.splice(idx,1)[0]);paint()}return
+  }else if(penSet.includes(tool)||tool==='tape'||tool==='laser'){
+   const r=pane.querySelector('.overlay').getBoundingClientRect(),unit=r.width/794,x=(e.clientX-r.left)/unit,y=(e.clientY-r.top)/unit-paperOffset(),hl=tool==='marker';
+   const s={page,c:hl?'#f6c82c':tool==='tape'?'#ffbb52':tool==='laser'?'#e2454a':colors[ink],alpha:hl?.45:1,w:hl?16:tool==='tape'?20:widths[weight],d:'M'+x+' '+y+'l.01 0'};
+   future=[];drawn.push(s);drag={type:'draw',r,s,unit};paint()
+  }
+ }
+ if(drag){drag.id=e.pointerId;app.setPointerCapture(e.pointerId)}
+});
+app.addEventListener('pointermove',e=>{
+ if(!drag||drag.id!==e.pointerId)return;
+ const d=drag;
+ if(d.type==='dock'){dock.x=d.ox+(e.clientX-d.x)/scale;dock.y=d.oy+(e.clientY-d.y)/scale;pad()}
+ if(d.type==='pan'){
+  const p=app.querySelector('[data-page="'+d.page+'"] .paper');
+  pageShift[+d.page]=Math.max(Math.min(0,p.parentElement.offsetHeight-p.offsetHeight-20),Math.min(0,d.top+(e.clientY-d.y)/scale));
+  p.style.marginTop=pageShift[+d.page]+'px'
+ }
+ if(d.type==='draw'){d.s.d+='L'+((e.clientX-d.r.left)/d.unit).toFixed(1)+' '+((e.clientY-d.r.top)/d.unit-paperOffset()).toFixed(1);paint()}
+});
+for(const ev of ['pointerup','pointercancel','lostpointercapture'])app.addEventListener(ev,e=>{clearTimeout(holdTimer);if(drag&&e.pointerId===drag.id)drag=null});
+$('#tabs').onclick=e=>{const b=e.target.closest('button');if(b){layout=b.dataset.opt;folded=false;render()}};
+$('#dual').onclick=()=>{dual=!dual;render()};
+$('#mirror').onclick=()=>{mirror=!mirror;render()};
+function toggleActual(){const on=document.body.classList.toggle('actual');$('#actual').textContent=on?'退出试用':'原比例试用';adjust()}
+$('#actual').onclick=toggleActual;
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.body.classList.contains('actual'))toggleActual()});
+$('#write').onclick=()=>{tool=lastPen;folded=false;render()};
+$('#browse').onclick=()=>{tool='hand';folded=false;render()};
+$('#reset').onclick=()=>{drawn=[];future=[];dock={x:0,y:0};pageShift=[0,0];mirror=dual=folded=stylus=false;tool='hand';lastPen=primary='pen';ink=0;weight=1;render()};
+$('#logo').innerHTML=glyph('pen',21);
+window.addEventListener('resize',adjust);
+render();
+</script>
+</body></html>

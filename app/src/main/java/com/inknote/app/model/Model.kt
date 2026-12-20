@@ -12,7 +12,10 @@ import kotlin.math.sqrt
 
 fun newId(): String = UUID.randomUUID().toString().replace("-", "").substring(0, 16)
 
-enum class StrokeKind { PEN, PENCIL, HIGHLIGHTER, BALLPOINT }
+enum class StrokeKind {
+    PEN, PENCIL, HIGHLIGHTER, BALLPOINT;
+    val pressureSensitive get() = this == PEN || this == PENCIL
+}
 
 enum class Template(val label: String) {
     BLANK("空白"), LINED("横线"), GRID("方格"), DOTTED("点阵"), CORNELL("康奈尔"), MUSIC("五线谱");
@@ -27,7 +30,12 @@ enum class LayoutMode(val label: String) {
 /** Immutable page item. Editing an item creates a new instance (simplifies undo). */
 sealed class PageItem {
     // The ID survives edits, but a paste gets a new identity.
-    var uid = newId()
+    // Loading, moving or recolouring immediately supplies the original ID.
+    // Only generate a fresh one for new items, once across editor/save threads.
+    @Volatile private var identity: String? = null
+    var uid: String
+        get() = identity ?: synchronized(this) { identity ?: newId().also { identity = it } }
+        set(value) { identity = value }
     var layer = "base"
     var meta = ""
 
@@ -45,17 +53,31 @@ class Stroke(
     val count: Int get() = points.size / 3
     // A round, stroked centerline handles constant-width turns and reversals
     // without crossing the two sides of an outline.
-    val constantWidth: Boolean by lazy {
-        kind == StrokeKind.BALLPOINT || kind == StrokeKind.HIGHLIGHTER ||
-            (1 until count).all { points[it * 3 + 2] == points[2] }
-    }
+    // Like the point array, the nib belongs to the stroke. Changing pen
+    // preferences cannot restyle existing ink, copies or exports.
+    @Volatile private var savedTip: StrokeTip? = null
+    val tip: StrokeTip get() = if (meta.isEmpty() || !kind.pressureSensitive) StrokeTip.AUTO
+        else savedTip ?: StrokeTip.read(meta).also { savedTip = it }
 
+    @Volatile private var uniform: Boolean? = null
+    val constantWidth: Boolean
+        get() = uniform ?: (!kind.pressureSensitive ||
+            (!tip.tapered && (1 until count).all { points[it * 3 + 2] == points[2] })).also { uniform = it }
+
+    // A pressure outline can depend on zoom. Publish its key and path as a
+    // single value so a second pane never observes a mismatched pair.
+    internal class CachedPath(val minimumWidth: Float, val path: Path, val naturalMinimum: Float)
     @Volatile
     @Transient
-    var cachedPath: Path? = null
+    internal var cachedPath: CachedPath? = null
 
-    override val bounds: RectF by lazy {
-        if (points.size < 3) return@lazy RectF()
+    // A stroke's points never change. Publish the completed bounds to readers
+    // without allocating a lazy delegate and a lambda for each stroke.
+    @Volatile private var box: RectF? = null
+    override val bounds: RectF get() = box ?: measureBounds().also { box = it }
+
+    private fun measureBounds(): RectF {
+        if (points.size < 3) return RectF()
         var l = Float.MAX_VALUE; var t = Float.MAX_VALUE; var r = -Float.MAX_VALUE; var b = -Float.MAX_VALUE
         var i = 0
         while (i + 2 < points.size) {
@@ -64,7 +86,7 @@ class Stroke(
             i += 3
         }
         val pad = width
-        RectF(l - pad, t - pad, r + pad, b + pad)
+        return RectF(l - pad, t - pad, r + pad, b + pad)
     }
 
     override fun transformed(m: Matrix): PageItem {
@@ -77,7 +99,11 @@ class Stroke(
         return Stroke(kind, color, width * matrixScale(m), out).inherit(this)
     }
 
-    fun withColor(c: Int) = Stroke(kind, c, width, points).inherit(this)
+    fun withColor(c: Int) = Stroke(kind, c, width, points).inherit(this).also {
+        it.cachedPath = cachedPath
+        it.uniform = uniform
+        it.box = box
+    }
 }
 
 class ImageItem(val fileName: String, val rect: RectF) : PageItem() {
@@ -197,6 +223,10 @@ class Page(
         currentLayer=cfg?.optString("current","base") ?: "base"
         loadedLayers=layerState
     }
+    fun canInsert(): Boolean {
+        refreshLayers()
+        return currentLayer !in hidden && currentLayer !in locked
+    }
     fun canEdit(item:PageItem):Boolean {
         refreshLayers()
         return item.layer !in hidden && item.layer !in locked
@@ -217,12 +247,51 @@ class Page(
     val contentHeight: Float get() = (height - marginTop - marginBottom).coerceAtLeast(80f)
     val hasMargins: Boolean get() = marginLeft > 0.5f || marginTop > 0.5f || marginRight > 0.5f || marginBottom > 0.5f
 
-    fun touch() { version++ }
+    @Transient private var spatialIndex: PageIndex? = null
+
+    fun touch() {
+        version++
+        spatialIndex = null
+    }
+
+    internal fun touchItems(before: List<PageItem>) {
+        version++
+        val index = spatialIndex ?: return
+        if (items.size < 512 || !index.reconcile(before,items)) spatialIndex = null
+    }
+
+    internal fun replaceAt(positions: IntArray, replacements: List<PageItem>) {
+        version++
+        for (i in positions.indices) {
+            val at = positions[i]
+            val item = replacements[i]
+            val old = items.set(at,item)
+            val index = spatialIndex ?: continue
+            // Bulk transforms in a dense cell can cost more than rebuilding
+            // once. Recolouring keeps every point and grid position intact.
+            if ((positions.size > 64 && !(old is Stroke && item is Stroke && old.points === item.points)) ||
+                !index.replace(at,old,item)) spatialIndex = null
+        }
+    }
+
+    // A new stroke can extend the existing index. Undo, touch repair and edits
+    // within its indexed prefix invalidate it just like any other replacement.
+    internal fun touchStroke(index: Int) {
+        version++
+        if (index < (spatialIndex?.size ?: 0)) spatialIndex = null
+    }
+
+    /** In painter order. May contain false positives, always test the exact bounds. */
+    internal fun candidates(region: RectF, build: Boolean = true): List<PageItem> {
+        if (!isInfinite || items.size < 512) return items
+        val index = spatialIndex ?: if (build) PageIndex().also { spatialIndex = it } else return items
+        return index.query(items, region)
+    }
 
     fun blankCopy() = Page(newId(), template, contentWidth, contentHeight, -1, bgColor, isInfinite = isInfinite)
 
-    fun snapshotCopy(pageId: String = id) = Page(
-        pageId, template, width, height, pdfIndex, bgColor, ArrayList(items),
+    fun snapshotCopy(pageId: String = id, content: List<PageItem> = items) = Page(
+        pageId, template, width, height, pdfIndex, bgColor, ArrayList(content),
         marginLeft, marginTop, marginRight, marginBottom, bookmarked, bookmarkLabel, isInfinite, notes, layerState,
     )
 

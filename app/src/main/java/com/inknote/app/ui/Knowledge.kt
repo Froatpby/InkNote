@@ -11,7 +11,7 @@ import com.inknote.app.model.*
 import org.json.*
 
 internal object Knowledge {
-    fun meta(raw:String?)=runCatching { JSONObject(raw.orEmpty()) }.getOrElse { JSONObject() }
+    fun meta(raw:String?) = if (raw.isNullOrEmpty()) JSONObject() else runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
     fun ref(id:String,page:String="",rect:RectF?=null,node:String="")=JSONObject().apply {
         put("doc",id);put("page",page);put("node",node)
         if(rect!=null) put("region",listOf(rect.left,rect.top,rect.right,rect.bottom).joinToString(","))
@@ -34,7 +34,7 @@ internal object Knowledge {
             val e=docs[pos]
             when(e.type) {
                 EntryType.NOTEBOOK -> {
-                    val pages=Repo.loadNotebook(e.id)?.pages ?: return@setItems
+                    val pages=Repo.loadIndex(e.id)?.pages ?: return@setItems
                     AlertDialog.Builder(a).setTitle(e.name).setItems(pages.mapIndexed { i,p ->
                         "第 "+(i+1)+" 页  "+p.bookmarkLabel
                     }.toTypedArray()) { _,i->receive(ref(e.id,pages[i].id)) }.show()
@@ -121,7 +121,7 @@ internal object Knowledge {
             fun matches(r:JSONObject?)= r!=null && r.optString("doc")==id &&
                 (pageId==null || r.optString("page")==pageId) && (nodeId==null || r.optString("node")==nodeId)
             for(e in Repo.all()) runCatching {
-                if(e.type==EntryType.NOTEBOOK) Repo.loadNotebook(e.id)?.pages?.forEachIndexed { i,p ->
+                if(e.type==EntryType.NOTEBOOK) Repo.loadIndex(e.id)?.pages?.forEachIndexed { i,p ->
                     for(t in p.items) if(t.meta.isNotEmpty()) {
                         val m=meta(t.meta)
                         if(matches(m.optJSONObject("source")) || matches(m.optJSONObject("inkLink")))

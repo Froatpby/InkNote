@@ -18,7 +18,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
-import androidx.appcompat.app.AppCompatActivity
 import com.inknote.app.App
 import com.inknote.app.Prefs
 import com.inknote.app.R
@@ -36,7 +35,7 @@ import io.noties.markwon.linkify.LinkifyPlugin
 import java.io.File
 import kotlin.math.roundToInt
 
-class MarkdownActivity : AppCompatActivity() {
+class MarkdownActivity : AppearanceActivity() {
 
     companion object {
         const val EXTRA_ENTRY_ID = "entry_id"
@@ -76,6 +75,8 @@ class MarkdownActivity : AppCompatActivity() {
     private lateinit var splitDivider: View
 
     private lateinit var markwon: Markwon
+    private var parsed: android.text.Spanned? = null
+    private val searchSpans = ArrayList<BackgroundColorSpan>()
     private var activePopup: PopupWindow? = null
 
     private var searchMatches = ArrayList<Int>()
@@ -142,6 +143,7 @@ class MarkdownActivity : AppCompatActivity() {
     }
 
     private fun rebuildMarkwon() {
+        parsed = null
         val th = themes[themeIdx]
         val d = resources.displayMetrics.density
         markwon = Markwon.builder(this)
@@ -282,6 +284,7 @@ class MarkdownActivity : AppCompatActivity() {
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     contentText = s?.toString() ?: ""
+                    parsed = null
                     dirty = true
                     if (mode == Mode.SPLIT) {
                         App.main.removeCallbacks(renderDebounce)
@@ -391,9 +394,12 @@ class MarkdownActivity : AppCompatActivity() {
     }
 
     private fun renderMarkdown() {
+        App.main.removeCallbacks(renderDebounce)
         searchMatches.clear()
-        val src = if (contentText.isBlank()) "*（空白文档，点击右上角编辑开始撰写）*" else contentText
-        val spanned = markwon.toMarkdown(src)
+        searchSpans.clear()
+        val spanned = parsed ?: markwon.toMarkdown(contentText.ifBlank {
+            "*（空白文档，点击右上角编辑开始撰写）*"
+        }).also { parsed = it }
         if (searchQuery.isNotEmpty()) {
             val s = SpannableString(spanned)
             val fullText = s.toString()
@@ -407,7 +413,9 @@ class MarkdownActivity : AppCompatActivity() {
                 val end = (pos + searchQuery.length).coerceAtMost(s.length)
                 if (pos in 0 until end) {
                     val bg = if (i == searchCursor) 0xFFFF9800.toInt() else 0x88FFE14D.toInt()
-                    s.setSpan(BackgroundColorSpan(bg), pos, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    val span = BackgroundColorSpan(bg)
+                    searchSpans.add(span)
+                    s.setSpan(span, pos, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             }
             markwon.setParsedMarkdown(previewTv, s)
@@ -424,14 +432,16 @@ class MarkdownActivity : AppCompatActivity() {
     private fun extractHeadings(): List<Heading> {
         val out = ArrayList<Heading>()
         var inCode = false
-        for (raw in contentText.lines()) {
+        val heading = Regex("^(#{1,6})\\s+(.+?)\\s*#*$")
+        val markup = Regex("[*_`~\\[\\]]")
+        for (raw in contentText.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("```") || line.startsWith("~~~")) { inCode = !inCode; continue }
-            if (inCode) continue
-            val m = Regex("^(#{1,6})\\s+(.+?)\\s*#*$").find(line)
+            if (inCode || !line.startsWith('#')) continue
+            val m = heading.find(line)
             if (m != null) {
                 val lvl = m.groupValues[1].length
-                val clean = m.groupValues[2].replace(Regex("[*_`~\\[\\]]"), "").trim()
+                val clean = m.groupValues[2].replace(markup, "").trim()
                 if (clean.isNotEmpty()) out.add(Heading(lvl, clean))
             }
         }
@@ -509,9 +519,25 @@ class MarkdownActivity : AppCompatActivity() {
     }
 
     private fun jumpSearch(delta: Int) {
+        if (parsed == null) renderMarkdown()
         if (searchMatches.isEmpty()) return
+        val previous = searchCursor
         searchCursor = (searchCursor + delta + searchMatches.size) % searchMatches.size
-        renderMarkdown()
+        val shown = previewTv.text
+        if (shown is Spannable && searchSpans.size == searchMatches.size) {
+            fun highlight(i: Int, color: Int) {
+                val pos = searchMatches[i]
+                shown.removeSpan(searchSpans[i])
+                val span = BackgroundColorSpan(color)
+                searchSpans[i] = span
+                shown.setSpan(span, pos, pos + searchQuery.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (previous != searchCursor) {
+                highlight(previous, 0x88FFE14D.toInt())
+                highlight(searchCursor, 0xFFFF9800.toInt())
+            }
+            updateSearchLabel()
+        } else renderMarkdown()
         searchMatches.getOrNull(searchCursor)?.let { scrollToTextOffset(it) }
     }
 

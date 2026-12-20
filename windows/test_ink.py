@@ -3,8 +3,8 @@ from lan import Peer, send, receive, exact
 from store import *
 from main import page, Window
 from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import QEvent, QPointF, Qt
-from PyQt5.QtGui import QImage, QMouseEvent
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
+from PyQt5.QtGui import QImage, QMouseEvent, QTabletEvent, QPen, QPainter, QColor
 import pypdfium2 as pdfium
 
 
@@ -216,6 +216,289 @@ class Checks(unittest.TestCase):
         w.open(w.active)
         self.assertEqual(keys, list(sheet.objs))
         self.assertTrue(all(not obj.path().isEmpty() for obj, _ in sheet.objs.values()))
+        w.close()
+
+    def test_stylus_and_mouse_do_not_mix_on_screen(self):
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.add("手写笔", "NOTEBOOK")
+        w.show()
+        app.processEvents()
+        sheet = w.sheet
+        sheet.change("pen")
+        origin = sheet.viewportTransform().map(QPointF(110.25, 145.625))
+
+        def tablet(kind, offset):
+            button = Qt.NoButton if kind == QEvent.TabletMove else Qt.LeftButton
+            buttons = Qt.NoButton if kind == QEvent.TabletRelease else Qt.LeftButton
+            pos = origin + QPointF(offset, 0)
+            event = QTabletEvent(kind, pos, pos, QTabletEvent.Stylus, QTabletEvent.Pen,
+                                 0.55, 0, 0, 0, 0, 0, Qt.NoModifier, 42, button, buttons)
+            QApplication.sendEvent(sheet.viewport(), event)
+            self.assertTrue(event.isAccepted())
+
+        tablet(QEvent.TabletPress, 0.0)
+        self.assertTrue(sheet.drawing.tablet)
+        tablet(QEvent.TabletMove, 8.25)
+        # A mouse-synthesized move and a save during a stroke must not
+        # displace the actual pen or terminate the pending gesture.
+        sheet.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, origin + QPointF(90, 12),
+                                         Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        self.assertFalse(w.save())
+        tablet(QEvent.TabletMove, 13.5)
+        tablet(QEvent.TabletRelease, 21.625)
+        self.assertIsNone(sheet.drawing)
+        self.assertTrue(w.save())
+        self.assertEqual(len(sheet.objs), 1)
+        ink = self.db.data[next(iter(sheet.objs))]
+        points = list(struct.iter_unpack(">fff", base64.b64decode(ink["pts"])))
+        self.assertEqual(len(points), 4)
+        self.assertAlmostEqual(points[0][1], 145.625, places=4)
+        self.assertAlmostEqual((points[-1][0] - points[0][0]) * sheet.transform().m11(), 21.625, places=3)
+        w.close()
+
+    def test_fine_ink_keeps_a_visible_preview_without_changing_stored_width(self):
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.add("细笔", "NOTEBOOK")
+        sheet = w.sheet
+        sheet.change("pen")
+        sheet.pathWidth = 0.5
+        sheet.resetTransform()
+        sheet.scale(0.125, 0.125)
+        sheet.begin_ink(QPointF(140, 140))
+        self.assertTrue(sheet.drawing.display_pen.isCosmetic())
+        sheet.finish_ink(QPointF(200, 200))
+        key = next(iter(sheet.objs))
+        ink = sheet.objs[key][0]
+        self.assertTrue(ink.pen().isCosmetic())
+        small = sheet.transform()
+        sheet.scale(32, 32)
+        self.assertEqual(0.5, ink.pen().widthF())
+        sheet.setTransform(small)
+        self.assertTrue(ink.pen().isCosmetic())
+        self.assertTrue(w.save())
+        self.assertEqual(0.5, self.db.data[key]["width"])
+        w.close()
+
+    def test_window_switch_preserves_last_point_and_continuous_edits_get_saved(self):
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.add("切换窗口", "NOTEBOOK")
+        w.show()
+        app.processEvents()
+        sheet = w.sheet
+        sheet.change("pen")
+        sheet.begin_ink(QPointF(20, 30), tablet=True)
+        sheet.extend_ink(QPointF(40, 30))
+        QApplication.sendEvent(sheet, QEvent(QEvent.WindowDeactivate))
+        self.assertIsNone(sheet.drawing)
+        self.assertEqual(len(sheet.objs), 1)
+        self.assertTrue(w.pending)
+        first = w.save_due
+        sheet.begin_ink(QPointF(80, 60))
+        sheet.finish_ink(QPointF(81, 60))
+        self.assertEqual(first, w.save_due)
+        w.save_due -= 13
+        w.dirty()
+        self.assertLessEqual(w.timer.remainingTime(), 1)
+        app.processEvents()
+        self.assertFalse(w.pending)
+        self.assertTrue(all(k in self.db.data for k in sheet.objs))
+        w.close()
+
+    def test_stored_path_matches_live_midpoints(self):
+        from canvas import InkLine, stored_ink_path
+        for n in (1, 2, 3, 65, 151):
+            points = [(i / 8, (i * 3) % 11) for i in range(n)]
+            points.insert(1, points[0])
+            encoded = base64.b64encode(b"".join(struct.pack(">fff", x, y, 1) for x, y in points))
+            line = InkLine(QPointF(*points[0]), None, 0)
+            for x, y in points[1:]:
+                line.add(QPointF(x, y))
+            self.assertEqual(stored_ink_path(encoded), line.path())
+
+    def test_partial_repaint_matches_final_highlighter(self):
+        import math
+        from canvas import InkLine
+        pen = QPen(QColor(255, 200, 4, 108), 15, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        line = InkLine(QPointF(0, 80), pen, 2)
+        reference = InkLine(QPointF(0, 80), None, 2)
+        for x in range(1, 641):
+            point = QPointF(x, 80 + 32 * math.sin(x / 24))
+            line.add(point)
+            reference.add(point)
+        self.assertEqual(line.path(), reference.path())
+        box = QRectF(303, 10, 48, 140)
+        def render(path):
+            bitmap = QImage(660, 160, QImage.Format_ARGB32_Premultiplied)
+            bitmap.fill(Qt.white)
+            painter = QPainter(bitmap)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setClipRect(box)
+            painter.setPen(pen)
+            painter.drawPath(path)
+            painter.end()
+            return bitmap
+        partial = line.path(box.adjusted(-10, -10, 10, 10))
+        self.assertLess(partial.elementCount(), reference.path().elementCount() // 2)
+        self.assertEqual(render(partial), render(reference.path()))
+
+    def test_infinite_canvas_opens_at_content_and_invalid_turn_keeps_zoom(self):
+        data = sample()
+        data["d/p/p"]["infinite"] = True
+        data["d/i/p/t"].update(x=-540, y=1100)
+        self.db.commit(data, 0)
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.show()
+        app.processEvents()
+        self.assertFalse(w.pager.isVisible())
+        self.assertTrue(w.sheet.viewport().rect().contains(w.sheet.mapFromScene(QPointF(-530, 1100))))
+        w.addpage()
+        self.assertEqual(1, len(w.pages))
+        w.add("分页", "NOTEBOOK")
+        self.assertTrue(w.pager.isVisible())
+        self.assertFalse(w.next_page.isEnabled())
+        self.assertFalse(w.prev_page.isEnabled())
+        w.sheet.scale(2, 2)
+        zoom = w.sheet.transform()
+        w.turn(-1)
+        self.assertEqual(w.sheet.transform(), zoom)
+        w.addpage()
+        self.assertTrue(w.prev_page.isEnabled())
+        self.assertFalse(w.next_page.isEnabled())
+        w.close()
+
+    def test_incremental_save_preserves_coordinates_history_and_merge_base(self):
+        data = sample()
+        data["d/p/p"]["infinite"] = True
+        data["d/i/p/t"].update(x=-17800, y=13000)
+        data["d/i/p/line"] = dict(t="tape", order=1, color=-1, width=5, box=[1, 2, 3, 4])
+        self.db.commit(data, 0)
+        w = Window(self.db)
+        sheet = w.sheet
+        line = sheet.objs["d/i/p/line"][0]
+        text = sheet.objs["d/i/p/t"][0]
+        self.assertTrue(sheet.paper.contains(text.sceneBoundingRect()))
+        line.setPos(30, 50)
+        self.assertTrue(w.pending)
+        self.assertEqual(sheet.changed_keys, {"d/i/p/line"})
+        self.assertTrue(w.save())
+        self.assertFalse(sheet.changed_keys)
+        self.assertEqual(self.db.data["d/i/p/line"]["box"], [31, 52, 33, 54])
+        self.assertEqual(w.base, self.db.data)
+        w.data["d/i/p/line"]["box"][0] = 77
+        self.assertEqual(self.db.data["d/i/p/line"]["box"][0], 31)
+        self.assertEqual(w.base["d/i/p/line"]["box"][0], 31)
+        w.data["d/i/p/line"]["box"][0] = 31
+        line.setPos(33, 51)
+        text.setPlainText("changed")
+        self.assertTrue(w.save())
+        self.assertEqual(self.db.data["d/i/p/line"]["box"], [34, 53, 36, 55])
+        self.assertEqual(self.db.data["d/i/p/t"]["text"], "changed")
+        self.assertEqual(w.base, self.db.data)
+        self.assertTrue(self.db.history())
+        w.close()
+
+    def test_moved_then_deleted_item_does_not_reappear_at_autosave(self):
+        from PyQt5.QtGui import QKeyEvent
+        self.db.commit(sample(), 0)
+        w = Window(self.db)
+        obj = w.sheet.objs["d/i/p/t"][0]
+        obj.setPos(20, 30)
+        obj.setSelected(True)
+        w.sheet.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+        self.assertTrue(w.save())
+        self.assertNotIn("d/i/p/t", self.db.data)
+        self.assertEqual(w.base, self.db.data)
+        self.assertFalse(w.sheet.changed_keys)
+        w.close()
+
+    def test_dotted_page_and_locked_layers(self):
+        data = sample()
+        data["d/p/p"]["template"] = 3
+        data["d/p/p"]["layers"] = json.dumps({"current": "base", "layers": {"base": {"locked": True}}})
+        self.db.commit(data, 0)
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.show()
+        app.processEvents()
+        self.assertLess(len(w.sheet.scene().items()), 6)
+        self.assertFalse(w.sheet.grab().isNull())
+        w.sheet.begin_ink(QPointF(100, 100))
+        self.assertIsNone(w.sheet.drawing)
+        self.assertIsNone(w.sheet.add_text(QPointF(100, 100), "不可写"))
+        self.assertFalse(w.pending)
+        self.assertEqual(w.data, data)
+        w.close()
+
+    def test_selecting_ink_ends_text_edit_before_color_change(self):
+        self.db.commit(sample(), 0)
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.show()
+        app.processEvents()
+        text = w.sheet.add_text(QPointF(12, 64), "文字")
+        self.assertTrue(text.isSelected())
+        w.sheet.change("pen")
+        self.assertFalse(text.isSelected())
+        self.assertFalse(w.fs.isVisible())
+        self.assertFalse(text.textInteractionFlags() & Qt.TextEditable)
+        w.close()
+
+    def test_palette_stays_local(self):
+        from workspace import apply_palette, PALETTES, colors
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.add("界面测试","NOTEBOOK")
+        w.show()
+        app.processEvents()
+        old = copy.deepcopy(w.data)
+        ink = w.sheet.ink.name()
+        for name in PALETTES:
+            apply_palette(w, name)
+            self.assertEqual(w.sheet.backgroundBrush().color().name(),colors(name)["desk"].lower())
+            self.assertNotIn("@",w.styleSheet())
+            self.assertEqual("#fbf8f0" if name=="米白" else "#ffffff",w.sheet.paper_item.brush().color().name())
+            self.assertEqual(ink,w.sheet.ink.name())
+            self.assertEqual(old,w.data)
+        apply_palette(w,"米白")
+        w.close()
+        again = Window(self.db)
+        self.assertEqual("米白",again.palette_name)
+        again.close()
+
+    def test_rack_visibility_and_preferences(self):
+        from PyQt5.QtCore import QTimer
+        from PyQt5.QtWidgets import QToolButton, QCheckBox
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.show()
+        w.add("手绘笔记", "NOTEBOOK")
+        app.processEvents()
+        height = w.sheet.height()
+        w.rack.click()
+        app.processEvents()
+        self.assertFalse(w.nav.isVisible())
+        self.assertGreater(w.sheet.height(), height)
+        self.assertTrue(w.rack.isVisible())
+        self.assertFalse(w.appearance.value("show_rack", type=bool))
+        def inspect():
+            d = app.activeModalWidget()
+            if d is None:
+                return
+            for b in d.findChildren(QToolButton):
+                if b.text() == "米白":
+                    b.click()
+            d.findChild(QCheckBox).click()
+            d.accept()
+        QTimer.singleShot(100, inspect)
+        QTimer.singleShot(1200, lambda: app.activeModalWidget() and app.activeModalWidget().reject())
+        w.palette_button.click()
+        self.assertEqual("米白", w.palette_name)
+        self.assertTrue(w.nav.isVisible())
+        self.assertTrue(w.rack.isChecked())
         w.close()
 
     def test_workspace_context(self):

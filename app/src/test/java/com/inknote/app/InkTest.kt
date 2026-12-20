@@ -55,6 +55,30 @@ class InkTest {
             assertEquals("Index me",reader.getText(it).trim())
         }
     }
+    @Test fun pdfIndexPreservesBlankPagesAndTextBoundaries() {
+        val doc = com.tom_roush.pdfbox.pdmodel.PDDocument()
+        val lines = listOf("", "First", "", "Fourth", "")
+        val bytes = ByteArrayOutputStream()
+        doc.use {
+            for (line in lines) {
+                val page = com.tom_roush.pdfbox.pdmodel.PDPage()
+                doc.addPage(page)
+                if (line.isEmpty()) continue
+                com.tom_roush.pdfbox.pdmodel.PDPageContentStream(doc,page).use { stream ->
+                    stream.beginText()
+                    stream.setFont(com.tom_roush.pdfbox.pdmodel.font.PDType1Font.HELVETICA,16f)
+                    stream.newLineAtOffset(80f,700f)
+                    stream.showText(line)
+                    stream.endText()
+                }
+            }
+            doc.save(bytes)
+        }
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(bytes.toByteArray()).use {
+            val rows = ContentSearch.pdfText(it)
+            assertEquals(lines, (0 until rows.length()).map { i -> rows.getString(i).trim() })
+        }
+    }
     @Test fun binary() {
         val nb=Notebook("one","文字")
         val t=TextItem("Hello 文本",0f,10f,250f,12f,Color.BLACK)
@@ -67,6 +91,26 @@ class InkTest {
         assertEquals(t.uid,r.transformed(Matrix()).uid)
         assertEquals("测试",copy.pages[0].notes)
         assertEquals(StrokeKind.BALLPOINT,(copy.pages[0].items[1] as Stroke).kind)
+    }
+    @Test fun lightweightIndexKeepsMetadataCoordinatesAndRejectsTruncatedInk() {
+        val long = Stroke(StrokeKind.PEN,1,3f,FloatArray(60_000) { it.toFloat() })
+        val card = Stroke(StrokeKind.PEN,2,3f,floatArrayOf(5f,10f,1f,20f,30f,1f)).apply {
+            meta = """{"question":"test"}"""
+            layer = "custom"
+        }
+        val text = TextItem("after",2f,3f,100f,11f,Color.RED)
+        val page = Page(items=arrayListOf(long,card,text,long),notes="notes")
+        val bytes = NotebookSerializer.write(Notebook("a","a",arrayListOf(page)))
+        val partial = NotebookSerializer.readIndex("a",bytes.inputStream()).pages.single()
+        assertEquals("notes",partial.notes)
+        assertEquals(listOf(card.uid,text.uid),partial.items.map { it.uid })
+        assertEquals(card.bounds, partial.items[0].bounds)
+        assertEquals(card.meta, partial.items[0].meta)
+        assertEquals(card.layer, partial.items[0].layer)
+        assertEquals(4,NotebookSerializer.read("a",bytes.inputStream()).pages.single().items.size)
+        assertThrows(EOFException::class.java) {
+            NotebookSerializer.readIndex("a",bytes.copyOf(bytes.size-1).inputStream())
+        }
     }
     @Test fun longAndShortStrokesShareBufferWithoutChangingCoordinates() {
         val page = Page()
@@ -165,20 +209,20 @@ class InkTest {
         val loop = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
         val syncViews = arrayListOf<android.view.View>()
         editor.window.decorView.findViewsWithText(syncViews, "编辑时同步设置", android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
-        val syncPill = syncViews.single() as android.widget.TextView
+        val syncPill = syncViews.single() as android.widget.ImageButton
         fun waitUntil(check: () -> Boolean) {
             repeat(180) {
                 loop.idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
                 if (check()) return
                 Thread.sleep(15)
             }
-            fail("没有完成编辑器同步 ${syncPill.text} ${LanSync.status} focus=${editor.hasWindowFocus()}")
+            fail("没有完成编辑器同步 ${syncPill.tooltipText} ${LanSync.status} focus=${editor.hasWindowFocus()}")
         }
-        waitUntil { (view.notebook!!.pages[0].items[0] as TextItem).text == "编辑器收到更新" && syncPill.text == "已同步" }
+        waitUntil { (view.notebook!!.pages[0].items[0] as TextItem).text == "编辑器收到更新" && syncPill.tooltipText == "已同步" }
         assertTrue(Versions.list(id).any { it.reason == "同步前" })
         view.putText(0,null,TextItem("编辑中上传",2f,2f,100f,14f,-1))
-        assertEquals("待同步", syncPill.text)
-        waitUntil { syncPill.text == "已同步" }
+        assertEquals("待同步", syncPill.tooltipText)
+        waitUntil { syncPill.tooltipText == "已同步" }
         val timestamp = LanSync.status
         loop.idleFor(2450, java.util.concurrent.TimeUnit.MILLISECONDS)
         val running = EditorActivity::class.java.getDeclaredField("exchanging").apply { isAccessible = true }

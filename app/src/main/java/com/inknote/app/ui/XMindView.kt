@@ -41,6 +41,9 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
     ) {
         val children = ArrayList<NodeBox>()
         val rect get() = RectF(x, y, x + w, y + h)
+        var branchHeight = h
+        val branchBounds = RectF()
+        val foldedCount = if (node.folded) node.descendantCount() else 0
     }
 
     var editable: Boolean = false
@@ -61,6 +64,7 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
     private var rootBox: NodeBox? = null
     private val allBoxes = ArrayList<NodeBox>()
     private val mapBounds = RectF()
+    private val viewport = RectF()
 
     private var searchQuery = ""
     private val searchHits = ArrayList<NodeBox>()
@@ -240,7 +244,7 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
 
             fun placeSide(side: List<NodeBox>, dir: Int) {
                 if (side.isEmpty()) return
-                val heights = side.map { subtreeHeight(it) }
+                val heights = side.map { it.branchHeight }
                 val totalH = heights.sum() + vGapL1 * (side.size - 1)
                 var curY = -totalH / 2f
                 for (i in side.indices) {
@@ -262,25 +266,23 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             if (!node.folded) {
                 for (ch in node.children) box.children.add(buildSubtree(ch, depth + 1, color, dir, allOut))
             }
+            if (box.children.isNotEmpty()) {
+                val gap = if (depth == 1) 12f else 9f
+                var sum = 0f
+                for (child in box.children) sum += child.branchHeight
+                box.branchHeight = max(box.h, sum + gap * (box.children.size - 1))
+            }
             return box
-        }
-
-        private fun subtreeHeight(box: NodeBox): Float {
-            if (box.children.isEmpty()) return box.h
-            val gap = if (box.depth == 1) 12f else 9f
-            var sum = 0f
-            for (c in box.children) sum += subtreeHeight(c)
-            sum += gap * (box.children.size - 1)
-            return max(box.h, sum)
         }
 
         private fun positionSubtree(box: NodeBox, x: Float, topY: Float, allocH: Float, dir: Int) {
             box.x = x
             box.y = topY + (allocH - box.h) / 2f
+            box.branchBounds.set(box.rect)
             if (box.children.isEmpty()) return
             val hGap = if (box.depth == 1) 34f else 26f
             val vGap = if (box.depth == 1) 12f else 9f
-            val childHeights = box.children.map { subtreeHeight(it) }
+            val childHeights = box.children.map { it.branchHeight }
             val totalChildH = childHeights.sum() + vGap * (box.children.size - 1)
             var curY = topY + (allocH - totalChildH) / 2f
             for (i in box.children.indices) {
@@ -288,6 +290,7 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                 val chH = childHeights[i]
                 val cx = if (dir > 0) box.x + box.w + hGap else box.x - hGap - ch.w
                 positionSubtree(ch, cx, curY, chH, dir)
+                box.branchBounds.union(ch.branchBounds)
                 curY += chH + vGap
             }
         }
@@ -301,6 +304,7 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             selectedNode: XMindNode?,
             editable: Boolean,
             s: DrawScratch,
+            viewport: RectF? = null,
         ) {
             val curvePaint = s.curvePaint
             val fillPaint = s.fillPaint
@@ -321,6 +325,10 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     val cx = if (ch.dir > 0) ch.x else ch.x + ch.w
                     val cy = ch.y + ch.h / 2f
                     val startX = if (parent.depth == 0) (if (ch.dir > 0) parent.x + parent.w else parent.x) else px
+                    // A connector may cross the viewport with both nodes outside.
+                    if (viewport != null && !RectF.intersects(ch.branchBounds, viewport) &&
+                        (min(startX,cx) > viewport.right || max(startX,cx) < viewport.left ||
+                            min(py,cy) > viewport.bottom || max(py,cy) < viewport.top)) continue
                     val dx = (cx - startX) * 0.48f
                     path.rewind()
                     path.moveTo(startX, py)
@@ -328,7 +336,7 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     curvePaint.color = ch.branchColor
                     curvePaint.strokeWidth = when (parent.depth) { 0 -> 2.8f; 1 -> 1.8f; else -> 1.3f }
                     c.drawPath(path, curvePaint)
-                    drawEdges(ch)
+                    if (viewport == null || RectF.intersects(ch.branchBounds, viewport)) drawEdges(ch)
                 }
             }
             drawEdges(root)
@@ -339,7 +347,12 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             val borderNormal = if (dark) 0xFF343A46.toInt() else 0xFFDCE2EC.toInt()
 
             fun drawNodes(box: NodeBox) {
+                if (viewport != null && box.depth > 0 && !RectF.intersects(box.branchBounds, viewport)) return
                 val r = box.rect
+                if (viewport != null && !RectF.intersects(r, viewport)) {
+                    for (ch in box.children) drawNodes(ch)
+                    return
+                }
                 val rad = when (box.depth) { 0 -> 14f; 1 -> 10f; else -> 7f }
                 val isHit = box in highlightSet
                 val isActive = box === activeHit
@@ -443,7 +456,7 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     val cx = if (box.dir < 0) r.left - 11f else r.right + 11f
                     val cy = r.centerY()
                     if (box.node.folded) {
-                        val cnt = box.node.descendantCount()
+                        val cnt = box.foldedCount
                         fillPaint.color = box.branchColor
                         c.drawCircle(cx, cy, 8.5f, fillPaint)
                         badgeText.textSize = 8.5f
@@ -592,7 +605,9 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
         canvas.save()
         canvas.translate(offX, offY)
         canvas.scale(scale, scale)
-        drawTree(canvas, root, dark, searchHitSet, searchHits.getOrNull(searchIndex), selectedNode, editable, drawScratch)
+        viewport.set(-offX/scale, -offY/scale, (width-offX)/scale, (height-offY)/scale)
+        viewport.inset(-36f,-36f) // badges, selection halo and connection widths
+        drawTree(canvas, root, dark, searchHitSet, searchHits.getOrNull(searchIndex), selectedNode, editable, drawScratch, viewport)
         canvas.restore()
     }
 
@@ -601,9 +616,9 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
     private fun hitNodeBoxAt(sx: Float, sy: Float, padX: Float = 8f, padY: Float = 6f): NodeBox? {
         val wx = (sx - offX) / scale
         val wy = (sy - offY) / scale
-        for (b in allBoxes.asReversed()) {
-            val hitRect = RectF(b.rect).apply { inset(-padX, -padY) }
-            if (hitRect.contains(wx, wy)) return b
+        for (i in allBoxes.lastIndex downTo 0) {
+            val b = allBoxes[i]
+            if (wx >= b.x-padX && wx < b.x+b.w+padX && wy >= b.y-padY && wy < b.y+b.h+padY) return b
         }
         return null
     }

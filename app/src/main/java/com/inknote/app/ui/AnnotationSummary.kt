@@ -121,11 +121,7 @@ internal object AnnotationSummary {
                         if (!current.get() || worker.isShutdown) return@execute
                         val b = runCatching {
                             if (pdf == null) pdf = book.pdfFile?.let { PdfPages(File(dir, it)) }
-                            val file = File.createTempFile("preview_", ".png", a.cacheDir)
-                            try {
-                                Exporter.renderCroppedRegionToFile(book.pages[m.index], m.rect, dir, pdf, file)
-                                BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = 2 })
-                            } finally { file.delete() }
+                            Exporter.renderCroppedRegion(book.pages[m.index], m.rect, dir, pdf, thumbnail = true)
                         }.getOrNull()
                         App.ui {
                             if (closed || !current.get()) b?.recycle()

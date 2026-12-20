@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -17,6 +18,7 @@ import com.inknote.app.Prefs
 import com.inknote.app.model.*
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import kotlin.math.*
 
 enum class Tool { PEN, PENCIL, HIGHLIGHTER, TAPE, LASER, ERASER, LASSO, TEXT, HAND, BALLPOINT }
@@ -41,7 +43,11 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         fun onScribbleErased() {}
         fun onErased() {}
         fun onCanvasTouched() {}
+        fun cropDestinationError(pageIndex: Int): String? = null
         fun onCropCaptured(pageIndex: Int, pageRect: RectF) {}
+        fun onCropFrameChanged(screenRect: RectF) {}
+        fun onSelectionDrag(s: Selection, x: Float, y: Float, grip: PointF, drop: Boolean): Boolean = false
+        fun onDragEnd() {}
     }
 
     var listener: Listener? = null
@@ -62,6 +68,8 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     val undo = UndoManager { c, isUndo -> applyChange(c, isUndo) }
 
     // ---------------------------------------------------------------- tools
+    internal var stylusOnlyOverride: Boolean? = null
+    internal var trialPen: PenFeel? = null
     var readOnly: Boolean = false
     var cropCaptureMode: Boolean = false
         set(v) {
@@ -115,14 +123,18 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private val overlayImageReadyCallback: () -> Unit = { overlay?.invalidate() }
 
     // ---------------------------------------------------------------- render cache
-    private class NodeEntry {
+    private val minInkWidth: Float get() = PageRenderer.minimumScreenWidth(scale)
+
+    private inner class NodeEntry {
+        var minInkWidth = 0f
         val node = RenderNode("page")
         var version = -1
-        var pdfBmpRef: Bitmap? = null
+        var pdfPreview: PdfPages.Preview? = null
         var excl = 0
         var recorded = 0
         val region = RectF()
         val additions = ArrayList<RenderNode>()
+        val onImageReady = { version = -1; invalidate() }
 
         fun clear() {
             node.discardDisplayList()
@@ -132,6 +144,15 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         }
     }
     private val nodes = HashMap<Page, NodeEntry>()
+    internal var displayWhite = Color.WHITE
+        set(value) {
+            if (field == value) return
+            field = value
+            nodes.values.forEach { it.clear() }
+            invalidate()
+        }
+
+    private fun paper(p: Page) = if (p.bgColor == Color.WHITE && p.pdfIndex < 0) displayWhite else p.bgColor
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x22000000 }
     private val gutterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x1F000000 }
 
@@ -143,20 +164,30 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     // ---------------------------------------------------------------- input state
     private sealed class Action
     private inner class InkAction(val page: Int, val kind: StrokeKind, val color: Int, val width: Float, val finger: Boolean) : Action() {
+        val feel = trialPen?.takeIf { it.kind == kind } ?: PenFeel.load(kind)
+        val smoothing = feel.smoothing(finger)
+        var tip = feel.tip
         var pts = FloatArray(512)
         var n = 0
         var snapped = false
         var lastSx = Float.NaN; var lastSy = Float.NaN
         var lastSampleTime = 0L
         var followX = 0f
-        val follow = if (kind == StrokeKind.HIGHLIGHTER) WritingFollow.OFF else Prefs.writingFollow
+        val follow = if (trialPen != null || kind == StrokeKind.HIGHLIGHTER) WritingFollow.OFF else Prefs.writingFollow
         var stillAnchorX = Float.NaN; var stillAnchorY = Float.NaN
         var screenTravel = 0f
         var stillSince = 0L
-        val holdEnabled = if (kind == StrokeKind.HIGHLIGHTER) Prefs.getInt("straightHL", 1) == 1 else Prefs.holdToShape
+        val holdEnabled = trialPen == null && if (kind == StrokeKind.HIGHLIGHTER) Prefs.getInt("straightHL", 1) == 1 else Prefs.holdToShape
         var holdScheduled = false
-        var constantWidth = true
+        var constantWidth = !tip.tapered
         var predictNextFrame = false
+        var repairTouch = false
+        var bridge: TouchStrokeTail? = null
+
+        fun disableRepair() {
+            repairTouch = false
+            bridge = null
+        }
         private var prevX = 0f
         private var prevY = 0f
 
@@ -167,7 +198,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         fun add(x: Float, y: Float, p: Float) {
             reserve(n + 1)
             val i = n * 3
-            if (finger && n > 0) {
+            if (smoothing > 0f && n > 0) {
                 val lx = pts[i - 3]; val ly = pts[i - 2]
                 // Correct only the middle sample, perpendicular to the local
                 // direction. The tip and endpoints stay exactly under the finger.
@@ -179,7 +210,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                         if (t > 0f && t < 1f) {
                             val ex = prevX + t * dx - lx; val ey = prevY + t * dy - ly
                             val deviation = hypot(ex, ey) * scale / density
-                            val weight = 0.5f * (1f - deviation / 4f).coerceAtLeast(0f)
+                            val weight = smoothing * (1f - deviation / 4f).coerceAtLeast(0f)
                             pts[i - 3] += weight * ex
                             pts[i - 2] += weight * ey
                         }
@@ -187,7 +218,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 }
                 prevX = lx; prevY = ly
             }
-            if (n > 0 && p != pts[2] && (kind == StrokeKind.PEN || kind == StrokeKind.PENCIL)) constantWidth = false
+            if (n > 0 && p != pts[2] && kind.pressureSensitive) constantWidth = false
             pts[i] = x; pts[i + 1] = y; pts[i + 2] = p
             n++
         }
@@ -196,8 +227,29 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         var moved = false
     }
     private inner class LaserAction : Action()
+    // Chunk bounds remain conservative when an eraser splits or deletes a
+    // stroke. Keep only the live counts so later samples can skip whole runs.
+    private class EraseBlock(val bounds: RectF, var size: Int)
     private inner class EraseAction : Action() {
         val before = LinkedHashMap<Page, List<PageItem>>()
+        val blocks = HashMap<Page, List<EraseBlock>>()
+
+        fun index(page: Page): List<EraseBlock>? {
+            if (page.items.size < 256 && page !in blocks) return null
+            return blocks.getOrPut(page) {
+                List((page.items.size + 63) / 64) { block ->
+                    val first = block * 64
+                    val end = min(first + 64, page.items.size)
+                    val box = RectF()
+                    for (i in first until end) {
+                        val item = page.items[i]
+                        if (item is Stroke || item is TapeItem) box.union(item.bounds)
+                    }
+                    EraseBlock(box, end - first)
+                }
+            }
+        }
+
         var lastX = Float.NaN; var lastY = Float.NaN
     }
     private inner class LassoAction(val page: Int) : Action() {
@@ -205,11 +257,14 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     }
     private inner class SelDragAction(val mode: Int, val ax: Float, val ay: Float, val sx: Float, val sy: Float) : Action() {
         val m = Matrix()
+        val grip = PointF(.5f, .5f)
         val startOffX = offX
         val startOffY = offY
         var pointerX = sx
         var pointerY = sy
         var lastAutoPanTime = SystemClock.uptimeMillis()
+        var outsidePane = false
+        var preview: PageItem? = null
     }
     private inner class TextTapAction(val sx: Float, val sy: Float) : Action() { var moved = false }
     private inner class CropAction(var sx: Float, var sy: Float, var ex: Float, var ey: Float) : Action()
@@ -226,13 +281,14 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private inner class HandAction(var lx: Float, var ly: Float, val sx: Float, val sy: Float, val startPage: Int) : Action() { var moved = false }
 
     private var action: Action? = null
+    private var previousTouch: TouchStrokeTail? = null
     private var pendingCrop: CropAction? = null
     private var actionPointer = -1
     private var actionStart = 0L
     private val selectionAutoPanRunnable = object : Runnable {
         override fun run() {
             val drag = action as? SelDragAction ?: return
-            if (drag.mode != 0) return
+            if (drag.mode != 0 || drag.outsidePane) return
             val edge = 56f * density
             val maxSpeed = 192f * density
             fun velocity(position: Float, extent: Int): Float = when {
@@ -257,7 +313,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             clampOffsets()
             if (abs(offX - oldX) < 0.01f && abs(offY - oldY) < 0.01f) return
             updateSelDrag(drag, drag.pointerX, drag.pointerY)
-            updateCurrentPage()
+            updateCurrentPage(onlyIfChanged = true)
             invalidate()
             overlay?.invalidate()
             postOnAnimation(this)
@@ -268,6 +324,8 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
 
     // finger gesture
     private var gesture = false
+    private val centroid = FloatArray(4)
+    private var pinchDetected = false
     private var gCx = 0f; private var gCy = 0f; private var gSpan = 0f; private var gStartSpan = 0f; private var gCount = 0
     private var gStart = 0L; private var gMaxFingers = 0; private var gMoved = 0f; private var gScaled = false
     private var gStartX = 0f; private var gStartY = 0f; private var gStartPage = 0; private var gSinglePointerId = -1
@@ -282,20 +340,60 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private var hoverEraser = false
 
     // selection
-    class Selection(val page: Int, var items: List<PageItem>) {
+    class Selection(val page: Int, val items: List<PageItem>) {
+        val rotatable = items.none { it is ImageItem || it is TextItem }
         val bounds = RectF()
         fun recompute() {
             bounds.setEmpty()
             items.forEach { if (bounds.isEmpty) bounds.set(it.bounds) else bounds.union(it.bounds) }
         }
         init { recompute() }
+
+        // The local overlay and split preview use the same display list.
+        // Moving the grip across the divider only changes the canvas transform.
+        private var recording: RenderNode? = null
+        private var redraw: (() -> Unit)? = null
+        private val ready = {
+            recording?.discardDisplayList()
+            redraw?.invoke()
+            Unit
+        }
+
+        internal fun drawMoving(c: Canvas, dir: File?, dark: Boolean, scale: Float, invalidate: () -> Unit) {
+            val floorWidth = PageRenderer.minimumScreenWidth(scale)
+            if (!c.isHardwareAccelerated || items.size <= 8) {
+                PageRenderer.drawItems(c,items,dir,darkPaper=dark,onImageReady=invalidate,minInkWidth=floorWidth)
+                return
+            }
+            redraw = invalidate
+            val node = recording ?: RenderNode("moving selection").also { recording = it }
+            if (!node.hasDisplayList()) {
+                node.setPosition(floor(bounds.left).toInt(),floor(bounds.top).toInt(),
+                    ceil(bounds.right).toInt(),ceil(bounds.bottom).toInt())
+                node.setClipToBounds(false)
+                val rc = node.beginRecording()
+                try {
+                    rc.translate(-node.left.toFloat(),-node.top.toFloat())
+                    PageRenderer.drawItems(rc,items,dir,darkPaper=dark,onImageReady=ready,minInkWidth=floorWidth)
+                } finally { node.endRecording() }
+            }
+            c.drawRenderNode(node)
+        }
+
+        internal fun releasePreview() {
+            redraw = null
+            recording?.discardDisplayList()
+            recording = null
+        }
     }
     var selection: Selection? = null
         private set
     private var excluded: Set<PageItem>? = null
     private var excludedPage: Page? = null
+    private var landing: Selection? = null
 
     companion object {
+        private val portableImage = Regex("(crop|img|scan)_[a-zA-Z0-9]+[.]png")
         var clipboard: List<PageItem> = emptyList()
         var clipboardDir: File? = null
 
@@ -308,6 +406,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         isFocusable = true
+        undo.busy = { inputInProgress }
         undo.onChanged = { listener?.onUndoChanged(undo.canUndo, undo.canRedo) }
     }
 
@@ -357,8 +456,9 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     val pageCount get() = notebook?.pages?.size ?: 0
     fun currentPageIndex() = currentPage
 
-    internal val busyForRefresh get() = action != null || gesture || selection != null || cropCaptureMode ||
-        !scroller.isFinished || spacing || pendingCrop != null
+    internal val inputInProgress get() = action != null || gesture || spacing
+    internal val busyForRefresh get() = inputInProgress || selection != null || cropCaptureMode ||
+        !scroller.isFinished || pendingCrop != null
 
     // Keep the same notebook instance for tab/split listeners. Anchor to the visible page ID.
     internal fun replaceSavedContent(fresh: Notebook, focus: Int? = null) {
@@ -577,14 +677,16 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         super.onSizeChanged(w, h, oldw, oldh)
         val nb = notebook ?: return
         val anchorPage = currentPage
-        val wasFit = !laidOut || abs(scale - fitScale) < 0.02f
+        val anchorX = docX(oldw / 2f)
+        val anchorY = docY(oldh / 2f)
+        val oldScale = scale
+        val oldTop = offY
+        val cropDoc = pendingCrop?.let { RectF(docX(it.sx),docY(it.sy),docX(it.ex),docY(it.ey)) }
+        val wasFit = !laidOut || abs(zoomRatio() - 1f) < 0.001f
         computeFit()
         val nextTw = min(2400, (w * 1.6f).toInt()).coerceAtLeast(400)
         pdf?.let { p ->
-            if (abs(p.targetWidth - nextTw) > 220) {
-                p.targetWidth = nextTw
-                p.clearCache()
-            }
+            if (abs(p.targetWidth - nextTw) > 220) p.targetWidth = nextTw
         }
         if (wasFit) scale = fitScale
         if (!laidOut) {
@@ -592,9 +694,39 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             if (isInfinite) fitInfiniteContent()
             else scrollToPage(if (pendingScrollPage >= 0) pendingScrollPage else 0)
             pendingScrollPage = -1
-        } else {
-            if (isInfinite) invalidate()
-            else scrollToPage(anchorPage.coerceIn(0, max(0, nb.pages.size - 1)))
+        } else if (w > 0 && h > 0 && oldw > 0 && oldh > 0) {
+            val target = scrollTargetPage
+            scroller.forceFinished(true)
+            scrollTargetPage = -1
+            previousTouch = null
+            if (!wasFit) {
+                val lower = if (isInfinite) 0.16f else 0.35f
+                scale = scale.coerceIn(fitScale * lower, fitScale * 12f)
+            }
+            if (!isInfinite && (target >= 0 || (wasFit && layoutMode != LayoutMode.VERTICAL && w != oldw))) {
+                scrollToPage(if (target >= 0) target else anchorPage)
+            } else {
+                // Keep the writing point in view when moving the split divider.
+                // At fit width, follow the top line instead of drifting down the
+                // document as more of the page becomes visible.
+                offX = w / 2f - anchorX * scale
+                offY = if (wasFit && !isInfinite && w != oldw && pendingCrop == null) {
+                    val top = 12f * density
+                    top + (oldTop - top) * (scale / oldScale)
+                } else h / 2f - anchorY * scale
+                clampOffsets()
+                updateCurrentPage(onlyIfChanged = true)
+                invalidate()
+                overlay?.invalidate()
+                selection?.let { listener?.onSelectionChanged(selectionScreenRect(it)) }
+            }
+        } else if (w > 0 && h > 0 && !isInfinite) {
+            scrollToPage(anchorPage)
+        }
+        if (cropDoc != null) pendingCrop?.let { crop ->
+            crop.sx=offX+cropDoc.left*scale; crop.ex=offX+cropDoc.right*scale
+            crop.sy=offY+cropDoc.top*scale; crop.ey=offY+cropDoc.bottom*scale
+            listener?.onCropFrameChanged(cropBounds(crop))
         }
         listener?.onScaleChanged(zoomRatio())
     }
@@ -645,16 +777,17 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     fun setMeta(pi:Int,old:PageItem,metadata:String) {
         val p=notebook?.pages?.getOrNull(pi) ?: return
         val idx=p.items.indexOf(old)
-        if(idx<0 || readOnly) return
-        val before=ArrayList(p.items)
+        if(idx<0 || readOnly || !p.canEdit(old)) return
         val updated=old.transformed(Matrix()).inherit(old)
         updated.meta=metadata
-        p.items[idx]=updated;commitItems(p,before);setSelection(Selection(pi,listOf(updated)))
+        commitReplacement(p,idx,updated)
+        val selected = selection?.takeIf { it.page == pi && old in it.items }?.items ?: listOf(old)
+        setSelection(Selection(pi, selected.map { if (it === old) updated else it }))
     }
 
     fun highlightLines(pi:Int,lines:List<RectF>,color:Int) {
         val p=notebook?.pages?.getOrNull(pi) ?: return
-        if(lines.isEmpty() || readOnly) return
+        if(lines.isEmpty() || !canInsert(p) || inputInProgress) return
         val before=ArrayList(p.items)
         for(b in lines) p.items.add(Stroke(StrokeKind.HIGHLIGHTER,color,b.height().coerceAtLeast(2f),
             floatArrayOf(b.left,b.centerY(),.6f,b.right,b.centerY(),.6f)))
@@ -751,25 +884,100 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
 
     fun zoomRatio(): Float = if (fitScale > 0f) scale / fitScale else 1f
 
-    fun snapshotPages(): List<Page> = notebook?.pages?.map { it.snapshotCopy() } ?: emptyList()
+    // In-progress erasing edits the page for immediate feedback. Saves and
+    // exports must not capture edits that can still be cancelled by a pinch.
+    private fun committedCopy(page: Page): Page {
+        val original = (action as? EraseAction)?.before?.get(page)
+        return page.snapshotCopy(content = original ?: page.items)
+    }
 
-    fun snapshotPage(index: Int): Page? = notebook?.pages?.getOrNull(index)?.snapshotCopy()
+    fun snapshotPages(): List<Page> = notebook?.pages?.map(::committedCopy) ?: emptyList()
 
-    /** Inserts copied/transferred items centered in the current visible area of this canvas. */
-    fun insertTransferredItems(items: List<PageItem>, sourceDir: File?, onPrepared: () -> Unit): Boolean {
-        val pi = currentPage
-        val p = notebook?.pages?.getOrNull(pi) ?: return false
-        if (items.isEmpty()) return false
-        val b = RectF(); items.forEach { if (b.isEmpty) b.set(it.bounds) else b.union(it.bounds) }
-        var cx = (width / 2f - offX) / scale - pageLeft.getOrElse(pi) { 0f }
-        var cy = (height / 2f - offY) / scale - pageTop.getOrElse(pi) { 0f }
+    fun snapshotPage(index: Int, region: RectF? = null): Page? {
+        val page = notebook?.pages?.getOrNull(index) ?: return null
+        if (region == null || action is EraseAction) return committedCopy(page)
+        // Do not build a cold index on the UI thread just to take a snapshot.
+        return page.snapshotCopy(content = page.candidates(region, build = false))
+    }
+
+    // The pointer selects the page. Keep the original grip when fitting to paper.
+    internal data class Placement(val page: Int, val transform: Matrix, val screen: RectF)
+    private fun dropPage(x: Float, y: Float, exact: Boolean): Int {
+        if (readOnly || scale <= 0f || width == 0 || height == 0) return -1
+        val pi = if (exact) pageAtDoc(docX(x), docY(y), strict = true) else currentPage
+        val p = notebook?.pages?.getOrNull(pi) ?: return -1
+        if (!p.canInsert() || pi !in pageLeft.indices || pi !in pageTop.indices) return -1
+        return pi
+    }
+
+    internal fun acceptsDrop(x: Float, y: Float) = !inputInProgress &&
+        x >= 0f && y >= 0f && x < width && y < height && dropPage(x,y,true) >= 0
+
+    internal fun placement(bounds: RectF, x: Float, y: Float, exact: Boolean, grip: PointF? = null): Placement? {
+        if (bounds.isEmpty) return null
+        val pi = dropPage(x, y, exact)
+        val p = notebook?.pages?.getOrNull(pi) ?: return null
+        val factor = if (isInfinite) 1f else minOf(1f, p.width / bounds.width(), p.height / bounds.height())
+        val w = bounds.width() * factor
+        val h = bounds.height() * factor
+        var left = docX(x) - pageLeft[pi] - w * (grip?.x ?: .5f)
+        var top = docY(y) - pageTop[pi] - h * (grip?.y ?: .5f)
         if (!isInfinite) {
-            val halfW = min(b.width() / 2f, p.width / 2f)
-            val halfH = min(b.height() / 2f, p.height / 2f)
-            cx = cx.coerceIn(halfW, (p.width - halfW).coerceAtLeast(halfW))
-            cy = cy.coerceIn(halfH, (p.height - halfH).coerceAtLeast(halfH))
+            left = left.coerceIn(0f, (p.width-w).coerceAtLeast(0f))
+            top = top.coerceIn(0f, (p.height-h).coerceAtLeast(0f))
         }
-        val m = Matrix().apply { setTranslate(cx - b.centerX(), cy - b.centerY()) }
+        val transform = Matrix().apply {
+            setScale(factor, factor)
+            postTranslate(left - bounds.left * factor, top - bounds.top * factor)
+        }
+        val sx = offX + (pageLeft[pi] + left) * scale
+        val sy = offY + (pageTop[pi] + top) * scale
+        return Placement(pi, transform, RectF(sx,sy,sx+w*scale,sy+h*scale))
+    }
+
+    internal fun moveSelectionTo(target: InkCanvasView, selection: Selection, drop: PointF, grip: PointF? = null,
+                                 activate: () -> Unit): Boolean {
+        if (this === target || readOnly || inputInProgress || target.inputInProgress ||
+            this.selection !== selection || selection.items.isEmpty()) return false
+        val source = notebook?.pages?.getOrNull(selection.page) ?: return false
+        val place = target.placement(selection.bounds, drop.x, drop.y, true, grip) ?: return false
+        val receiver = target.notebook?.pages?.getOrNull(place.page) ?: return false
+        val moving = selection.items.toHashSet()
+        val ordered = ArrayList<PageItem>(moving.size)
+        val remaining = ArrayList<PageItem>((source.items.size - moving.size).coerceAtLeast(0))
+        for (item in source.items) if (item in moving) ordered.add(item) else remaining.add(item)
+        if (ordered.size != moving.size || ordered.any { !source.canEdit(it) }) return false
+        val ids = ordered.mapTo(hashSetOf()) { it.uid }
+        if (receiver.items.any { it.uid in ids }) return false
+        // Finish all fallible file operations before modifying either document.
+        val placed = target.prepareCopies(ordered, dir, place.transform, move = true) ?: return false
+        placed.forEach { it.layer = receiver.currentLayer }
+        // Both live lists are replaced below. Their old instances become undo snapshots.
+        val from = Change.Items(source, source.items, remaining)
+        val to = Change.Items(receiver, receiver.items, receiver.items + placed)
+        source.items = ArrayList(from.after)
+        receiver.items = ArrayList(to.after)
+        source.touchItems(from.before)
+        receiver.touchItems(to.before)
+        clearSelection()
+        undo.pushMove(from, target.undo, to)
+        contentChanged()
+        target.contentChanged()
+        target.tool = Tool.LASSO
+        target.listener?.onToolChanged(Tool.LASSO)
+        activate()
+        target.setSelection(Selection(place.page, placed))
+        return true
+    }
+
+    fun insertTransferredItems(items: List<PageItem>, sourceDir: File?, drop: PointF? = null, onPrepared: () -> Unit): Boolean {
+        if (items.isEmpty() || inputInProgress) return false
+        val b = RectF()
+        items.forEach { b.union(it.bounds) }
+        val at = placement(b, drop?.x ?: width/2f, drop?.y ?: height/2f, drop != null) ?: return false
+        val pi = at.page
+        val p = notebook?.pages?.getOrNull(pi) ?: return false
+        val m = at.transform
         val copies = prepareCopies(items, sourceDir, m) ?: return false
         onPrepared()
         val before = ArrayList(p.items)
@@ -785,47 +993,55 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         beforeMap: LinkedHashMap<Page, List<PageItem>>,
     ): Boolean {
         val page = notebook?.pages?.getOrNull(pageIndex) ?: return false
+        if (readOnly) return false
         val segBounds = RectF(min(ax, bx) - r, min(ay, by) - r, max(ax, bx) + r, max(ay, by) + r)
         var changed = false
+        val blocks = (action as? EraseAction)?.takeIf { it.before === beforeMap }?.index(page)
         var i = 0
-        while (i < page.items.size) {
-            val it = page.items[i]
-            if (!page.canEdit(it) || !RectF.intersects(it.bounds, segBounds)) { i++; continue }
-            if (it is TapeItem) {
-                if (Geo.segToSegDist(ax, ay, bx, by, it.x1, it.y1, it.x2, it.y2) < r + it.thickness * 0.5f) {
-                    if (!beforeMap.containsKey(page)) beforeMap[page] = ArrayList(page.items)
-                    page.items.removeAt(i); changed = true; continue
-                }
-                i++; continue
+        for (b in 0 until (blocks?.size ?: 1)) {
+            val block = blocks?.get(b)
+            if (block != null && !RectF.intersects(block.bounds, segBounds)) {
+                i += block.size
+                continue
             }
-            if (it !is Stroke) { i++; continue }
-            if (!eraserPartial) {
-                if (strokeHit(it, ax, ay, bx, by, r)) {
-                    if (!beforeMap.containsKey(page)) beforeMap[page] = ArrayList(page.items)
-                    page.items.removeAt(i); changed = true; continue
+            val start = i
+            val count = block?.size ?: page.items.size
+            for (index in 0 until count) {
+                val item = page.items[i]
+                if ((item !is Stroke && item !is TapeItem) ||
+                    !RectF.intersects(item.bounds, segBounds) || !page.canEdit(item)) {
+                    i++
+                    continue
                 }
-                i++
-            } else {
-                val pieces = splitStroke(it, ax, ay, bx, by, r)
+                val pieces = when {
+                    item is TapeItem -> if (Geo.segToSegDist(ax, ay, bx, by, item.x1, item.y1, item.x2, item.y2) <
+                        r + item.thickness * 0.5f) emptyList() else null
+                    item is Stroke && eraserPartial -> splitStroke(item, ax, ay, bx, by, r)
+                    item is Stroke && strokeHit(item, ax, ay, bx, by, r) -> emptyList()
+                    else -> null
+                }
                 if (pieces == null) { i++; continue }
-                if (!beforeMap.containsKey(page)) beforeMap[page] = ArrayList(page.items)
-                page.items.removeAt(i)
-                page.items.addAll(i, pieces)
-                i += pieces.size
+                if (page !in beforeMap) beforeMap[page] = ArrayList(page.items)
+                if (pieces.isEmpty()) page.items.removeAt(i)
+                else {
+                    page.items[i++] = pieces.first()
+                    for (j in 1 until pieces.size) page.items.add(i++, pieces[j])
+                }
                 changed = true
             }
+            if (block != null) block.size = i - start
         }
         if (changed) { page.touch(); invalidate() }
         return changed
     }
 
     fun commitExternalErase(beforeMap: LinkedHashMap<Page, List<PageItem>>) {
-        for ((page, before) in beforeMap) {
-            if (before.size != page.items.size || before.indices.any { before[it] !== page.items[it] }) {
-                undo.push(Change.Items(page, before, ArrayList(page.items)))
-            }
+        val edits = beforeMap.mapNotNull { (page, before) ->
+            if (before == page.items) null else Change.Items(page, before, ArrayList(page.items))
         }
-        if (beforeMap.isNotEmpty()) listener?.onContentChanged()
+        if (edits.isEmpty()) return
+        undo.push(edits.singleOrNull() ?: Change.Erase(edits))
+        listener?.onContentChanged()
     }
 
     // ================================================================ change application
@@ -841,11 +1057,28 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 val idx = nb.pages.indexOf(page)
                 if (!isInfinite && idx >= 0 && !isPageVisible(idx)) scrollToPage(idx)
             }
-            is Change.Items -> {
-                c.page.items = ArrayList(if (isUndo) c.before else c.after)
-                c.page.touch()
+            is Change.Replace -> {
+                c.page.replaceAt(c.positions, if (isUndo) c.before else c.after)
                 val idx = nb.pages.indexOf(c.page)
                 if (!isInfinite && idx >= 0 && !isPageVisible(idx)) scrollToPage(idx)
+            }
+            is Change.Items -> {
+                val before = c.page.items
+                c.page.items = ArrayList(if (isUndo) c.before else c.after)
+                c.page.touchItems(before)
+                val idx = nb.pages.indexOf(c.page)
+                if (!isInfinite && idx >= 0 && !isPageVisible(idx)) scrollToPage(idx)
+            }
+            is Change.Erase -> {
+                for (edit in c.edits) {
+                    edit.page.items = ArrayList(if (isUndo) edit.before else edit.after)
+                    edit.page.touch()
+                }
+                val first = nb.pages.indexOf(c.edits.first().page)
+                if (first >= 0 && c.edits.none { edit ->
+                        val index = nb.pages.indexOf(edit.page)
+                        index >= 0 && isPageVisible(index)
+                    }) scrollToPage(first)
             }
             is Change.Pages -> {
                 nb.pages.clear(); nb.pages.addAll(if (isUndo) c.before else c.after)
@@ -889,16 +1122,37 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         listener?.onContentChanged()
     }
 
-    private fun commitStroke(page: Page, a: InkAction) {
-        val stroke = Stroke(a.kind, a.color, a.width, a.pts.copyOf(a.n * 3))
+    private fun extendTouchStroke(page: Page, a: InkAction): Change.AddStroke? {
+        val tail = a.bridge ?: return null
+        if (!tail.confirmed || !tail.current(page)) return null
+        val old = tail.change.stroke
+        val points = old.points.copyOf(old.points.size + a.n * 3)
+        a.pts.copyInto(points, old.points.size, 0, a.n * 3)
+        val stroke = Stroke(a.kind, a.color, a.width, points).inherit(old)
+        val next = Change.AddStroke(page, stroke, tail.change.index)
+        if (!undo.replaceLastStroke(tail.change, next)) return null
+        page.items[next.index] = stroke
+        return next
+    }
+
+    private fun commitStroke(page: Page, a: InkAction, up: MotionEvent? = null) {
         page.refreshLayers()
-        stroke.layer = page.currentLayer
-        val index = page.items.size
-        page.items.add(stroke)
         action = null
         actionPointer = -1
-        undo.push(Change.AddStroke(page, stroke, index))
-        touchStroke(page, index)
+        val change = extendTouchStroke(page, a) ?: run {
+            val stroke = Stroke(a.kind, a.color, a.width, a.pts.copyOf(a.n * 3))
+            stroke.layer = page.currentLayer
+            stroke.meta = a.tip.metadata
+            val added = Change.AddStroke(page, stroke, page.items.size)
+            page.items.add(stroke)
+            undo.push(added)
+            added
+        }
+        touchStroke(page, change.index)
+        previousTouch = if (a.repairTouch && a.n >= 2 && up != null && up.actionMasked == MotionEvent.ACTION_UP &&
+            up.eventTime - a.lastSampleTime in 0L..48L) {
+            TouchStrokeTail(change, up.eventTime, up.deviceId, scale)
+        } else null
         contentChanged()
     }
 
@@ -907,27 +1161,54 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private fun touchStroke(page: Page, index: Int) {
         val entry = nodes[page]
         val oldVersion = page.version
-        page.touch()
+        page.touchStroke(index)
         if (entry != null && entry.version == oldVersion && index >= entry.recorded && entry.excl == 0) {
             entry.version = page.version
         }
     }
 
-    private fun commitItems(page: Page, before: List<PageItem>) {
+    private fun commitReplacement(page: Page, at: Int, item: PageItem) {
+        commitReplacement(Change.Replace(page,intArrayOf(at),listOf(page.items[at]),listOf(item)))
+    }
+
+    private fun commitReplacement(change: Change.Replace) {
+        change.page.replaceAt(change.positions,change.after)
+        undo.push(change)
+        contentChanged()
+    }
+
+    private fun commitItems(page: Page, before: List<PageItem>, preserveLayers: Boolean = false) {
         page.refreshLayers()
-        if(page.layerState.isNotEmpty()) {
+        if(!preserveLayers && page.layerState.isNotEmpty()) {
             val ids=before.mapTo(hashSetOf()) { it.uid }
             for(item in page.items) if(item.uid !in ids) item.layer=page.currentLayer
         }
         undo.push(Change.Items(page, before, ArrayList(page.items)))
-        page.touch()
+        page.touchItems(before)
         contentChanged()
+    }
+
+    // Replace one protected attachment layer as an ordinary reversible page edit.
+    internal fun replaceHiddenLayer(page: Page, layer: String, items: List<PageItem>): Boolean {
+        if (readOnly || inputInProgress || notebook?.pages?.contains(page)!=true) return false
+        val state = org.json.JSONObject(page.layerState)
+        val layers = state.getJSONObject("layers")
+        layers.put(layer,org.json.JSONObject().put("name","题目解析").put("hidden",true).put("locked",true))
+        page.layerState=state.toString()
+        val before=page.items
+        page.items=ArrayList(before.filterNot { it.layer==layer })
+        for (item in items) page.items.add(item.transformed(Matrix()).apply { this.layer=layer })
+        commitItems(page,before,preserveLayers=true)
+        return true
     }
 
     fun undoAction() { finishOrCancelAction(); undo.undo() }
     fun redoAction() { finishOrCancelAction(); undo.redo() }
 
-    private fun finishOrCancelAction() { if (action != null) cancelAction() }
+    private fun finishOrCancelAction() {
+        previousTouch = null
+        if (action != null) cancelAction()
+    }
 
     // ---- pages & margins
     fun addPageAfter(index: Int, template: Template? = null): Int {
@@ -959,6 +1240,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         val before = ArrayList(nb.pages)
         val np = src.snapshotCopy(pageId = newId())
         np.items = ArrayList(src.items.map { it.transformed(Matrix()).inherit(it, copy = true).also { c -> c.uid = newId() } })
+        remapQuestionMembers(src.items, np.items)
         nb.pages.add(index + 1, np)
         undo.push(Change.Pages(before, ArrayList(nb.pages), index + 1))
         relayout(); computeFit(); scrollToPage(index + 1); contentChanged()
@@ -1049,6 +1331,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     }
 
     fun setAllTapesRevealed(revealed: Boolean) {
+        if (readOnly || inputInProgress) return
         val p = notebook?.pages?.getOrNull(currentPage) ?: return
         var any = false
         val before = ArrayList(p.items)
@@ -1063,7 +1346,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
 
     fun clearPage(index: Int) {
         val p = notebook?.pages?.getOrNull(index) ?: return
-        if (p.items.isEmpty()) return
+        if (readOnly || p.items.none { p.canEdit(it) }) return
         finishOrCancelAction()
         if (selection?.page == index) clearSelection()
         val before = ArrayList(p.items)
@@ -1072,24 +1355,46 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     }
 
     // ---- text / image
-    fun putText(pageIndex: Int, old: TextItem?, new: TextItem?) {
-        val p = notebook?.pages?.getOrNull(pageIndex) ?: return
-        if (new != null) PageRenderer.layoutText(new)
-        val before = ArrayList(p.items)
-        val idx = if (old != null) p.items.indexOf(old) else -1
-        if (idx >= 0) { if (new != null) p.items[idx] = new.inherit(p.items[idx]) else p.items.removeAt(idx) }
-        else if (new != null) p.items.add(new)
-        commitItems(p, before)
+    private var nextLayerNotice = 0L
+
+    private fun canInsert(page: Page): Boolean {
+        if (readOnly) return false
+        if (page.canInsert()) return true
+        val now = SystemClock.uptimeMillis()
+        if (now >= nextLayerNotice) {
+            android.widget.Toast.makeText(context, "请先切换到可编辑的图层", android.widget.Toast.LENGTH_SHORT).show()
+            nextLayerNotice = now + 2500
+        }
+        return false
     }
 
-    fun replaceItem(pi: Int, old: PageItem, replacement: PageItem) {
-        val p = notebook?.pages?.getOrNull(pi) ?: return
-        val at = p.items.indexOf(old)
-        if (at < 0 || readOnly) return
-        val before = ArrayList(p.items)
-        p.items[at] = replacement.inherit(old)
-        commitItems(p, before)
-        setSelection(Selection(pi, listOf(replacement)))
+    fun putText(pageIndex: Int, old: TextItem?, new: TextItem?): Boolean {
+        val p = notebook?.pages?.getOrNull(pageIndex) ?: return false
+        if (readOnly || inputInProgress) return false
+        val idx = if (old != null) p.items.indexOf(old) else -1
+        if (old == null) {
+            if (new == null || !canInsert(p)) return false
+        } else if (idx < 0 || !p.canEdit(old)) return false
+        if (new != null) PageRenderer.layoutText(new)
+        if (old != null && new != null) commitReplacement(p,idx,new.inherit(old))
+        else {
+            val before = ArrayList(p.items)
+            if (old == null) p.items.add(requireNotNull(new)) else p.items.removeAt(idx)
+            commitItems(p,before)
+        }
+        if (old != null && selection?.items?.contains(old) == true) {
+            setSelection(new?.let { Selection(pageIndex, listOf(it)) })
+        }
+        return true
+    }
+
+    fun replaceItem(pi: Int, old: PageItem, replacement: PageItem): Boolean {
+        val p = notebook?.pages?.getOrNull(pi) ?: return false
+        val at = p.items.lastIndexOf(old)
+        if (at < 0 || readOnly || inputInProgress || !p.canEdit(old)) return false
+        commitReplacement(p,at,replacement.inherit(old))
+        if (selection?.items?.contains(old) == true) setSelection(Selection(pi, listOf(replacement)))
+        return true
     }
 
     fun pasteText(value: String, size: Float, color: Int) {
@@ -1099,24 +1404,33 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         val y = docY(height / 2f) - pageTop[currentPage]
         val text = TextItem(value, if (isInfinite) x else x.coerceIn(0f,p.width-w),
             if (isInfinite) y else y.coerceIn(0f, p.height*.85f), w, size, color)
-        PageRenderer.layoutText(text)
-        putText(currentPage, null, text)
+        if (!putText(currentPage, null, text)) return
         tool = Tool.LASSO
         listener?.onToolChanged(tool)
         setSelection(Selection(currentPage, listOf(text)))
     }
 
-    fun insertImage(fileName: String, imgW: Int, imgH: Int, meta: String = "") {
-        val nb = notebook ?: return
-        if (imgW <= 0 || imgH <= 0 || scale <= 0f) return
-        val pi = currentPage
-        val p = nb.pages.getOrNull(pi) ?: return
-        val maxW = if (isInfinite) 340f else p.width * 0.6f
-        val maxH = if (isInfinite) 280f else p.height * 0.45f
+    fun insertImage(fileName: String, imgW: Int, imgH: Int, meta: String = "",
+                    pi: Int = currentPage, select: Boolean = true): Boolean {
+        if (imgW <= 0 || imgH <= 0 || scale <= 0f || inputInProgress) return false
+        val p = notebook?.pages?.getOrNull(pi) ?: return false
+        if (!canInsert(p)) return false
+        val visible = isPageVisible(pi)
+        val view = if (visible && width > 0 && height > 0) {
+            val x = pageLeft[pi]; val y = pageTop[pi]
+            RectF(docX(0f)-x, docY(0f)-y, docX(width.toFloat())-x, docY(height.toFloat())-y)
+                .apply { if (!isInfinite) intersect(0f, 0f, p.width, p.height) }
+        } else null
+        var maxW = if (isInfinite) 340f else p.width * 0.6f
+        var maxH = if (isInfinite) 280f else p.height * 0.45f
+        if (view != null && select) {
+            maxW = min(maxW, view.width() * .8f)
+            maxH = min(maxH, view.height() * .8f)
+        }
         val s = min(maxW / imgW, maxH / imgH)
         val w = imgW * s; val h = imgH * s
-        var cx = (width / 2f - offX) / scale - pageLeft.getOrElse(pi) { 0f }
-        var cy = (height / 2f - offY) / scale - pageTop.getOrElse(pi) { 0f }
+        var cx = view?.centerX() ?: p.width / 2
+        var cy = view?.centerY() ?: p.height / 2
         if (!isInfinite) {
             cx = cx.coerceIn(w / 2, p.width - w / 2)
             cy = cy.coerceIn(h / 2, p.height - h / 2)
@@ -1126,13 +1440,22 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         val before = ArrayList(p.items)
         p.items.add(item)
         commitItems(p, before)
-        tool = Tool.LASSO
-        listener?.onToolChanged(Tool.LASSO)
-        setSelection(Selection(pi, listOf(item)))
+        if (select && (visible || pi == currentPage)) {
+            tool = Tool.LASSO
+            listener?.onToolChanged(Tool.LASSO)
+            setSelection(Selection(pi, listOf(item)))
+        }
+        return true
     }
 
     // ---- selection
     private fun setSelection(s: Selection?) {
+        if (landing != null && landing !== s) {
+            landing = null
+            excluded = null
+            excludedPage = null
+            invalidate()
+        }
         if (s == null) {
             if (action is SelDragAction) cancelAction()
             if (excluded != null || excludedPage != null) {
@@ -1147,12 +1470,15 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
 
     fun clearSelection() { if (selection != null) setSelection(null) }
 
-    fun confirmCropCapture(): Boolean {
-        val crop = pendingCrop ?: return false
-        pendingCrop = null
-        finishCrop(crop)
+    // Commit on release, but let the shared preview paint the item until it settles.
+    internal fun setLanding(s: Selection, active: Boolean) {
+        if (selection !== s || (!active && landing !== s)) return
+        landing = if (active) s else null
+        excluded = if (active) s.items.toHashSet() else null
+        excludedPage = if (active) notebook?.pages?.getOrNull(s.page) else null
+        listener?.onSelectionChanged(if (active) null else selectionScreenRect(s))
+        invalidate()
         overlay?.invalidate()
-        return true
     }
 
     fun selectionScreenRect(s: Selection): RectF {
@@ -1164,6 +1490,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     fun deleteSelection() {
         val s = selection ?: return
         val p = notebook?.pages?.getOrNull(s.page) ?: return
+        if (readOnly || inputInProgress || s.items.any { !p.canEdit(it) }) return
         val before = ArrayList(p.items)
         val set = s.items.toHashSet()
         p.items.removeAll { it in set }
@@ -1181,41 +1508,56 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     fun duplicateSelection() {
         val s = selection ?: return
         val p = notebook?.pages?.getOrNull(s.page) ?: return
+        if (readOnly || inputInProgress || s.items.any { !p.canEdit(it) }) return
+        if (!canInsert(p)) return
         val m = Matrix().apply { setTranslate(16f, 16f) }
         val copies = s.items.map {
             val mapped = it.transformed(m).also { copy -> copy.uid = newId() }
             if (mapped is TextItem) PageRenderer.layoutText(mapped)
             mapped
         }
+        remapQuestionMembers(s.items, copies)
         val before = ArrayList(p.items)
         p.items.addAll(copies)
         commitItems(p, before)
         setSelection(Selection(s.page, copies))
     }
 
+    // Keep both the selection order and page z-order. Repeated indexOf calls
+    // make dragging a large lasso quadratic in the number of selected strokes.
+    private inline fun replaceSelection(page: Page, s: Selection, edit: (PageItem) -> PageItem) {
+        if (s.items.isEmpty()) return
+        // All selections are collected in painter order. Start with the top
+        // item so a newly inserted clipping only takes one comparison.
+        val positions = IntArray(s.items.size)
+        var at = page.items.lastIndex
+        for (i in s.items.indices.reversed()) {
+            while (at >= 0 && page.items[at] !== s.items[i]) at--
+            if (at < 0) return // A stale selection must not overwrite another item.
+            positions[i] = at--
+        }
+        val updated = s.items.map(edit)
+        commitReplacement(Change.Replace(page,positions,s.items,updated))
+        setSelection(Selection(s.page, updated))
+    }
+
     fun recolorSelection(color: Int) {
         val s = selection ?: return
         val p = notebook?.pages?.getOrNull(s.page) ?: return
-        val before = ArrayList(p.items)
-        val newItems = ArrayList<PageItem>()
-        for (it in s.items) {
-            val i = p.items.indexOf(it)
-            val n = when (it) {
+        if (readOnly || inputInProgress || s.items.any { !p.canEdit(it) }) return
+        replaceSelection(p, s) {
+            when (it) {
                 is Stroke -> if (it.kind == StrokeKind.HIGHLIGHTER) it.withColor((color and 0xFFFFFF) or (it.color and 0xFF000000.toInt())) else it.withColor(color)
                 is TextItem -> it.with(color = color).also { PageRenderer.layoutText(it) }
                 is TapeItem -> it.withColor(color)
                 else -> it
             }
-            if (i >= 0) p.items[i] = n
-            newItems.add(n)
         }
-        commitItems(p, before)
-        setSelection(Selection(s.page, newItems))
     }
 
     fun paste(pageIndex: Int, x: Float, y: Float): Boolean {
         val p = notebook?.pages?.getOrNull(pageIndex) ?: return false
-        if (clipboard.isEmpty()) return false
+        if (clipboard.isEmpty() || inputInProgress || !canInsert(p)) return false
         val b = RectF(); clipboard.forEach { if (b.isEmpty) b.set(it.bounds) else b.union(it.bounds) }
         val m = Matrix().apply { setTranslate(x - b.centerX(), y - b.centerY()) }
         val items = prepareCopies(clipboard, clipboardDir, m) ?: return false
@@ -1227,30 +1569,83 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         return true
     }
 
-    private fun prepareCopies(items: List<PageItem>, sourceDir: File?, transform: Matrix): List<PageItem>? {
+    // A duplicate question must refer to its own strokes, even on the same page.
+    private fun remapQuestionMembers(originals: List<PageItem>, copies: List<PageItem>) {
+        if (copies.none { it.meta.contains("members") }) return
+        val ids = originals.indices.associate { originals[it].uid to copies[it].uid }
+        for (item in copies) {
+            if (!item.meta.contains("members")) continue
+            val meta = runCatching { org.json.JSONObject(item.meta) }.getOrNull() ?: continue
+            for (key in listOf("wrongQuestion", "reviewCard")) {
+                val record = meta.optJSONObject(key) ?: continue
+                val members = record.optJSONArray("members") ?: continue
+                val next = org.json.JSONArray()
+                for (i in 0 until members.length()) ids[members.optString(i)]?.let { next.put(it) }
+                record.put("members", next)
+            }
+            item.meta = meta.toString()
+        }
+    }
+
+    private fun sameImage(a: File, b: File): Boolean {
+        if (Files.isSameFile(a.toPath(), b.toPath())) return true
+        if (a.length() != b.length()) return false
+        a.inputStream().buffered().use { left ->
+            b.inputStream().buffered().use { right ->
+                val x = ByteArray(16384)
+                val y = ByteArray(x.size)
+                while (true) {
+                    val n = left.read(x)
+                    if (n != right.read(y)) return false
+                    if (n < 0) return true
+                    if (!x.contentEquals(y)) return false
+                }
+            }
+        }
+    }
+
+    private fun prepareCopies(items: List<PageItem>, sourceDir: File?, transform: Matrix, move: Boolean = false): List<PageItem>? {
         val destination = dir ?: return null
         val created = ArrayList<File>()
         val names = HashMap<String, String>()
         return try {
             items.map { item ->
-                when (val mapped = item.transformed(transform).also { it.uid = newId() }) {
+                when (val mapped = item.transformed(transform).also { if (!move) it.uid = newId() }) {
                     is ImageItem -> {
                         val source = sourceDir?.let { File(it, mapped.fileName) }
                         if (source == null || !source.isFile) throw IOException("图片文件不存在")
                         if (sourceDir == destination) mapped else {
                             val name = names.getOrPut(mapped.fileName) {
-                                val file = File.createTempFile("img_", ".png", destination)
+                                // Reuse the same immutable image on a return trip. Keep the
+                                // old file available for undo and other references.
+                                val preferred = File(destination, source.name)
+                                val portable = move && portableImage.matches(source.name)
+                                if (portable && preferred.isFile && sameImage(source, preferred)) return@getOrPut source.name
+                                // Immutable attachments can share file data with the
+                                // old path retained by undo and version history.
+                                if (portable && !preferred.exists()) {
+                                    try {
+                                        Files.createLink(preferred.toPath(), source.toPath())
+                                        created.add(preferred)
+                                        return@getOrPut preferred.name
+                                    } catch (_: IOException) {
+                                        // File systems without links use the copy path.
+                                    } catch (_: UnsupportedOperationException) {}
+                                }
+                                val file = if (portable && preferred.createNewFile()) preferred
+                                    else File.createTempFile("img_", ".png", destination)
                                 created.add(file)
                                 source.inputStream().use { input -> file.outputStream().use { input.copyTo(it) } }
                                 file.name
                             }
+                            ImageCache.reusePreview(source, File(destination,name))
                             ImageItem(name, mapped.rect).inherit(mapped)
                         }
                     }
                     is TextItem -> mapped.also { PageRenderer.layoutText(it) }
                     else -> mapped
                 }
-            }
+            }.also { if (!move) remapQuestionMembers(items, it) }
         } catch (error: Exception) {
             created.forEach { it.delete() }
             android.util.Log.w("InkNote", "无法复制选区图片", error)
@@ -1306,8 +1701,9 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         }
     }
 
-    private fun isPageVisible(i: Int): Boolean {
+    internal fun isPageVisible(i: Int): Boolean {
         val nb = notebook ?: return false
+        if (i !in nb.pages.indices || i !in pageLeft.indices || i !in pageTop.indices) return false
         if (isInfinite) return true
         val l = pageLeft[i] * scale + offX
         val r = (pageLeft[i] + nb.pages[i].width) * scale + offX
@@ -1411,10 +1807,12 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             canvas.translate(offX, offY)
             canvas.scale(scale, scale)
             if (canvas.isHardwareAccelerated && gapPreview == null) {
-                PageRenderer.drawInfiniteBackground(canvas, p, visibleRegion)
+                PageRenderer.drawInfiniteBackground(canvas, p, visibleRegion, paper(p))
                 drawRecordedPage(canvas, p, null, visibleRegion)
             } else {
-                PageRenderer.drawInfiniteRegion(canvas, p, visibleRegion, dir, if (p === excludedPage) excluded else null, onImageReady = imageReadyCallback)
+                PageRenderer.drawInfiniteRegion(canvas, p, visibleRegion, dir, if (p === excludedPage) excluded else null,
+                    paper = paper(p), onImageReady = imageReadyCallback, minInkWidth = minInkWidth,
+                    useIndex = action !is EraseAction && gapPreview == null)
             }
             canvas.restore()
             return
@@ -1441,14 +1839,17 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             canvas.translate(left, top)
             canvas.drawRect(-1f, 1.5f * density, p.width * scale + 1f, p.height * scale + 2.5f * density, shadowPaint)
             canvas.scale(scale, scale)
-            val pdfBmp = if (p.pdfIndex >= 0) pdfFor(p) else null
+            val preview = if (p.pdfIndex >= 0) pdf?.preview(p.pdfIndex, nodes[p]?.pdfPreview, imageReadyCallback) else null
+            val pdfBmp = preview?.bitmap
             if (gapPreview != null && i == gapPage) {
                 val safe = pdfBmp?.takeIf { hw || it.config != Bitmap.Config.HARDWARE }
-                PageRenderer.drawPage(canvas, gapPreview!!, safe, dir, onImageReady = imageReadyCallback)
-            } else if (hw) drawRecordedPage(canvas, p, pdfBmp)
+                PageRenderer.drawPage(canvas, gapPreview!!, safe, dir,
+                    paper = paper(p), onImageReady = imageReadyCallback, minInkWidth = minInkWidth)
+            } else if (hw) drawRecordedPage(canvas, p, preview)
             else {
                 val safeBmp = if (pdfBmp != null && pdfBmp.config == Bitmap.Config.HARDWARE) null else pdfBmp
-                PageRenderer.drawPage(canvas, p, safeBmp, dir, if (p === excludedPage) excluded else null, onImageReady = imageReadyCallback)
+                PageRenderer.drawPage(canvas, p, safeBmp, dir, if (p === excludedPage) excluded else null,
+                    paper = paper(p), onImageReady = imageReadyCallback, minInkWidth = minInkWidth)
             }
             canvas.restore()
 
@@ -1457,13 +1858,20 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 canvas.drawRect(right, top, right + doubleGutter * scale, bot, gutterPaint)
             }
         }
-        if (nodes.size > 16 && firstVis >= 0) {
-            val keep = (firstVis - 3)..(lastVis + 3)
-            val it = nodes.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
-                val idx = nb.pages.indexOf(e.key)
-                if (idx !in keep) { e.value.clear(); it.remove() }
+        pdf?.finishFrame()
+        if (firstVis >= 0 && nodes.size > (if (pdf == null) 16 else lastVis - firstVis + 3)) {
+            // The display lists themselves keep bitmaps alive. Drop distant
+            // lists too, without scanning a long book once for every node.
+            val buffer = if (pdf == null) 3 else 1
+            val startKeep = max(0, firstVis - buffer)
+            val endKeep = min(nb.pages.size, lastVis + buffer + 1)
+            val iterator = nodes.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if ((startKeep until endKeep).none { nb.pages[it] === entry.key }) {
+                    entry.value.clear()
+                    iterator.remove()
+                }
             }
         }
     }
@@ -1472,20 +1880,17 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
     }
 
-    private fun pdfFor(p: Page): Bitmap? {
-        val pdf = pdf ?: return null
-        val b = pdf.get(p.pdfIndex)
-        if (b == null) pdf.request(p.pdfIndex) { invalidate() }
-        return b
-    }
-
-    private fun drawRecordedPage(canvas: Canvas, p: Page, pdfBmp: Bitmap?, viewport: RectF? = null) {
+    private fun drawRecordedPage(canvas: Canvas, p: Page, preview: PdfPages.Preview?, viewport: RectF? = null) {
         val e = nodes.getOrPut(p) { NodeEntry() }
         val exclHash = if (p === excludedPage) System.identityHashCode(excluded) else 0
         val reframe = viewport != null && (!e.region.contains(viewport) || e.region.width() > viewport.width() * 3f)
-        if (reframe || e.version != p.version || e.pdfBmpRef !== pdfBmp || e.excl != exclHash ||
+        // A pinch can produce a new scale every frame. Reuse the display
+        // list while pinching and refresh once when the gesture ends.
+        val resizeInk = !gesture && e.minInkWidth != minInkWidth
+        if (reframe || resizeInk || e.version != p.version || e.pdfPreview !== preview || e.excl != exclHash ||
             !e.node.hasDisplayList() || e.additions.any { !it.hasDisplayList() }) {
             e.clear()
+            e.minInkWidth = minInkWidth
             if (viewport != null) {
                 // Leave room for edge following and short pans. Re-record once
                 // the screen leaves this region or zoom makes it excessive.
@@ -1497,17 +1902,21 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             val rc = e.node.beginRecording()
             try {
                 val omit = if (p === excludedPage) excluded else null
-                val ready = { p.touch(); invalidate() }
-                if (viewport == null) PageRenderer.drawPage(rc, p, pdfBmp, dir, omit, onImageReady = ready)
+                // A completed image decode changes this display list only. It
+                // must not invalidate an in-flight excerpt or a pen continuation.
+                val ready = e.onImageReady
+                if (viewport == null) PageRenderer.drawPage(rc, p, preview?.bitmap, dir, omit,
+                    paper = paper(p), onImageReady = ready, minInkWidth = e.minInkWidth)
                 else {
                     rc.translate(-e.node.left.toFloat(), -e.node.top.toFloat())
-                    PageRenderer.drawInfiniteItems(rc, p, e.region, dir, omit, onImageReady = ready)
+                    PageRenderer.drawInfiniteItems(rc, p, e.region, dir, omit, onImageReady = ready,
+                        minInkWidth = e.minInkWidth, useIndex = action !is EraseAction)
                 }
             } finally {
                 e.node.endRecording()
             }
             e.recorded = p.items.size
-            e.version = p.version; e.pdfBmpRef = pdfBmp; e.excl = exclHash
+            e.version = p.version; e.pdfPreview = preview; e.excl = exclHash
         }
         canvas.drawRenderNode(e.node)
         // Batch new strokes separately, so even a very full page never needs
@@ -1518,7 +1927,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             val rc = batch.beginRecording()
             try {
                 if (viewport != null) rc.translate(-batch.left.toFloat(), -batch.top.toFloat())
-                drawNewStrokes(rc, p, e.recorded)
+                drawNewStrokes(rc, p, e.recorded, e.minInkWidth)
             } finally {
                 batch.endRecording()
             }
@@ -1529,16 +1938,16 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         if (e.recorded < p.items.size) {
             canvas.save()
             canvas.clipRect(e.region)
-            drawNewStrokes(canvas, p, e.recorded)
+            drawNewStrokes(canvas, p, e.recorded, e.minInkWidth)
             canvas.restore()
         }
     }
 
-    private fun drawNewStrokes(canvas: Canvas, page: Page, start: Int) {
+    private fun drawNewStrokes(canvas: Canvas, page: Page, start: Int, minWidth: Float) {
         val dark = PageRenderer.isDark(page.bgColor)
         for (i in start until page.items.size) {
             val stroke = page.items[i] as Stroke
-            if (page.isVisible(stroke)) PageRenderer.drawStroke(canvas, stroke, darkPaper = dark)
+            if (page.isVisible(stroke)) PageRenderer.drawStroke(canvas, stroke, darkPaper = dark, minInkWidth = minWidth)
         }
     }
 
@@ -1562,6 +1971,14 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         style = Paint.Style.STROKE; strokeWidth = 2.0f * resources.displayMetrics.density
         color = 0xFF3B66F5.toInt(); pathEffect = DashPathEffect(floatArrayOf(10f, 6f), 0f)
     }
+    internal fun setFrameColor(color: Int) {
+        lassoPaint.color = color
+        handlePaint.color = color
+        handleLine.color = color
+        cropStroke.color = color
+        cropFill.color = (color and 0x00ffffff) or 0x19000000
+        overlay?.invalidate()
+    }
     private val laserFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val laserPath = Path()
     private var laserRadii = FloatArray(128)
@@ -1571,8 +1988,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private var laserRy = FloatArray(128)
     private val laserCapRect = RectF()
 
-    private fun canRotateSelection(s: Selection): Boolean =
-        s.items.none { it is ImageItem || it is TextItem }
+    private fun canRotateSelection(s: Selection): Boolean = s.rotatable
 
     fun drawOverlay(canvas: Canvas) {
         gap?.let { g ->
@@ -1604,9 +2020,27 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 if (!isInfinite) canvas.clipRect(0f, 0f, p.width, p.height)
                 if (a.n > 0) {
                     val count = a.n + predictedSamples(a)
-                    liveStroke.update(a.kind, a.pts, a.n, count, a.width, a.constantWidth, livePath)
+                    val minimum = if (a.kind == StrokeKind.HIGHLIGHTER) 0f else minInkWidth
+                    liveStroke.update(a.kind, a.pts, a.n, count, a.width, a.constantWidth, livePath, minimum, a.tip)
+                    val center = StrokeBuilder.useCenterline(a.constantWidth, a.width, minimum) && count > 1
+                    val dark = PageRenderer.isDark(p.bgColor)
+                    val tail = a.bridge?.takeIf { it.confirmed && it.current(p) }
+                    if (tail != null && center) {
+                        livePath.moveTo(tail.x, tail.y)
+                        livePath.lineTo(a.pts[0], a.pts[1])
+                    }
                     PageRenderer.drawStrokePath(canvas, livePath, a.kind, a.color, a.width, a.pts[2],
-                        a.constantWidth && count > 1, PageRenderer.isDark(p.bgColor))
+                        center, dark, minInkWidth = minimum, dot = count == 1)
+                    // A line appended to a filled outline has zero area. Draw
+                    // the temporary touch bridge as a round line in that case.
+                    if (tail != null && !center) {
+                        livePath.rewind()
+                        livePath.moveTo(tail.x, tail.y)
+                        livePath.lineTo(a.pts[0], a.pts[1])
+                        val pressure = (tail.change.stroke.points.last() + a.pts[2]) * .5f
+                        PageRenderer.drawStrokePath(canvas, livePath, a.kind, a.color, a.width, pressure,
+                            true, dark, minInkWidth = minimum)
+                    }
                 }
                 canvas.restore()
             }
@@ -1630,15 +2064,29 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             }
             is SelDragAction -> {
                 val s = selection
-                if (s != null && s.page in nb.pages.indices) {
+                if (s != null && !a.outsidePane && s.page in nb.pages.indices) {
                     val p = nb.pages[s.page]
                     canvas.save()
                     canvas.translate(pageLeft[s.page] * scale + offX, pageTop[s.page] * scale + offY)
                     canvas.scale(scale, scale)
-                    canvas.concat(a.m)
-                    PageRenderer.drawItems(canvas, s.items, dir, darkPaper = PageRenderer.isDark(p.bgColor), onImageReady = overlayImageReadyCallback)
+                    val single = s.items.singleOrNull()
+                    val preview = if (a.mode >= FrameHandles.LEFT && (single is TextItem || single is TapeItem)) {
+                        a.preview ?: stretch(single,a).also { a.preview=it }
+                    } else null
+                    val r: RectF
+                    if (preview != null) {
+                        PageRenderer.drawItem(canvas,preview,dir,darkPaper=PageRenderer.isDark(p.bgColor))
+                        r=RectF(preview.bounds)
+                    } else {
+                        canvas.concat(a.m)
+                        if (a.mode == 0) s.drawMoving(canvas,dir,PageRenderer.isDark(p.bgColor),scale,overlayImageReadyCallback)
+                        else PageRenderer.drawItems(canvas, s.items, dir, darkPaper = PageRenderer.isDark(p.bgColor),
+                            onImageReady = overlayImageReadyCallback,
+                            minInkWidth = PageRenderer.minimumScreenWidth(scale * matrixScale(a.m)))
+                        r=RectF(s.bounds)
+                        a.m.mapRect(r)
+                    }
                     canvas.restore()
-                    val r = RectF(s.bounds); a.m.mapRect(r)
                     r.offset(pageLeft[s.page], pageTop[s.page])
                     drawSelectionFrame(canvas, RectF(r.left * scale + offX, r.top * scale + offY, r.right * scale + offX, r.bottom * scale + offY), canRotateSelection(s))
                 }
@@ -1648,7 +2096,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             else -> {}
         }
         if (action !is CropAction && action !is CropAdjustAction) pendingCrop?.let { drawCropFrame(canvas, cropBounds(it)) }
-        if (action !is SelDragAction) selection?.let { drawSelectionFrame(canvas, selectionScreenRect(it), canRotateSelection(it)) }
+        if (action !is SelDragAction && landing == null) selection?.let { drawSelectionFrame(canvas, selectionScreenRect(it), canRotateSelection(it)) }
 
         // Smooth continuous fading laser beam
         if (laserPts.isNotEmpty()) {
@@ -1756,29 +2204,38 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private fun drawCropFrame(canvas: Canvas, rect: RectF) {
         canvas.drawRect(rect, cropFill)
         canvas.drawRect(rect, cropStroke)
-        val hr = 7f * density
-        for ((x, y) in listOf(rect.left to rect.top, rect.right to rect.top, rect.left to rect.bottom, rect.right to rect.bottom)) {
-            canvas.drawCircle(x, y, hr, handlePaint)
-            canvas.drawCircle(x, y, hr - 1.8f * density, handleInner)
-        }
+        drawFrameHandles(canvas, rect, false)
     }
 
-    private fun drawSelectionFrame(c: Canvas, r: RectF, showRotate: Boolean) {
-        val pad = 6 * density
-        r.inset(-pad, -pad)
+    internal fun drawSelectionFrame(c: Canvas, r: RectF, showRotate: Boolean) {
+        r.inset(-6 * density, -6 * density)
         c.drawRect(r, lassoPaint)
-        val hr = 6.5f * density
-        for ((x, y) in listOf(r.left to r.top, r.right to r.top, r.left to r.bottom, r.right to r.bottom)) {
-            c.drawCircle(x, y, hr, handlePaint)
-            c.drawCircle(x, y, hr - 2 * density, handleInner)
+        drawFrameHandles(c, r, showRotate)
+    }
+
+    private fun drawFrameHandles(c: Canvas, r: RectF, rotate: Boolean) {
+        val d = density
+        val cx = r.centerX()
+        val cy = r.centerY()
+        fun corner(x: Float, y: Float) {
+            c.drawCircle(x, y, 5.75f*d, handlePaint)
+            c.drawCircle(x, y, 3.8f*d, handleInner)
         }
-        if (showRotate) {
-            val rx = r.centerX()
-            val ry = r.top - 22 * density
-            c.drawLine(rx, r.top, rx, ry + hr, handleLine)
-            c.drawCircle(rx, ry, hr + 1 * density, handlePaint)
-            c.drawCircle(rx, ry, hr - 1.5f * density, handleInner)
+        fun grip(x:Float,y:Float,w:Float,h:Float) {
+            c.drawRoundRect(x-w-d,y-h-d,x+w+d,y+h+d,5*d,5*d,handleInner)
+            c.drawRoundRect(x-w,y-h,x+w,y+h,4*d,4*d,handlePaint)
         }
+        if (rotate) {
+            val ry = r.top - FrameHandles.ROTATE_OFFSET*d
+            c.drawLine(cx,r.top,cx,ry,handleLine)
+            corner(cx,ry)
+        }
+        corner(r.left,r.top); corner(r.right,r.top)
+        corner(r.left,r.bottom); corner(r.right,r.bottom)
+        val w = (r.width()/2-8*d).coerceIn(1.8f*d,10*d)
+        val h = (r.height()/2-8*d).coerceIn(1.8f*d,10*d)
+        grip(cx,r.top,w,3*d); grip(cx,r.bottom,w,3*d)
+        grip(r.left,cy,3*d,h); grip(r.right,cy,3*d,h)
     }
 
     // ================================================================ input
@@ -1816,7 +2273,12 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 val idx = e.actionIndex
                 val id = e.getPointerId(idx)
                 val pen = isPen(e, idx)
-                if (e.pointerCount > 1) predicting = false
+                val previous = previousTouch
+                previousTouch = null
+                if (e.pointerCount > 1) {
+                    predicting = false
+                    (action as? InkAction)?.disableRepair()
+                }
 
                 // Flexcil-style rectangular crop capture mode (works with stylus OR finger, even on read-only reference pane!)
                 if (cropCaptureMode) {
@@ -1834,7 +2296,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                         }
                         overlay?.invalidate()
                     } else {
-                        if (action is CropAction) cancelAction()
+                        if (action is CropAction || action is CropAdjustAction) cancelAction()
                         beginGesture(e)
                     }
                     velocity?.addMovement(e)
@@ -1852,8 +2314,11 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                     lastStylusTime = e.eventTime
                     val curAct = action
                     // If a resting palm briefly started a finger stroke right before stylus landed, yield to stylus
-                    if (curAct != null && actionIsFinger && curAct !is SelDragAction && e.eventTime - actionStart < 350) {
-                        cancelAction()
+                    if (curAct != null && actionIsFinger && curAct !is SelDragAction) {
+                        val old = e.findPointerIndex(actionPointer)
+                        val resting = old >= 0 && (largeContact(e, old) ||
+                            (curAct is InkAction && curAct.screenTravel < 3 * density))
+                        if (resting || e.eventTime - actionStart < 350) cancelAction()
                     }
                     if (action == null) {
                         if (gesture) endGesture(e, cancelled = true)
@@ -1863,27 +2328,44 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                         startAction(e, idx, id, eraserEnd, finger = false)
                     } else ignored.add(id)
                 } else {
-                    val stylusOnly = Prefs.stylusOnly
+                    val stylusOnly = stylusOnlyOverride ?: Prefs.stylusOnly
                     val a = action
                     if (a != null) {
                         val young = e.eventTime - actionStart < 220
                         val barelyMoved = a !is InkAction || a.screenTravel < 18 * density
-                        if (actionIsFinger && a is SelDragAction) {
+                        val active = e.findPointerIndex(actionPointer)
+                        // A large palm arriving beside a writing tip is not the
+                        // start of a pinch. Don't throw away a short character.
+                        if (a is InkAction && active >= 0 && largeContact(e, idx) && !largeContact(e, active)) {
+                            ignored.add(id)
+                        } else if (actionIsFinger && a is SelDragAction) {
                             cancelAction(); beginGesture(e)
                         } else if (actionIsFinger && young && barelyMoved && a !is SelDragAction) {
                             cancelAction(); beginGesture(e)
                         } else if (actionIsFinger && a is HandAction) {
                             cancelAction(); beginGesture(e)
                         } else ignored.add(id)
-                    } else if (stylusOnly && selection == null && e.eventTime - lastStylusTime < 550 && !gesture) {
-                        ignored.add(id)
-                    } else if (!gesture && fingerCount(e, -1) == 1 && !stylusOnly && tool != Tool.HAND) {
+                    } else if (stylusOnly && !gesture && e.pointerCount == 1 && tool == Tool.LASSO &&
+                        selection?.let { hitSelection(it, e.getX(idx), e.getY(idx)) } != null) {
                         parent?.requestDisallowInterceptTouchEvent(true)
                         startAction(e, idx, id, eraserEnd = false, finger = true)
+                    } else if (stylusOnly && selection == null && e.eventTime - lastStylusTime < 550 && !gesture) {
+                        // Allow an intentional pinch immediately after a pen
+                        // lift, but continue to ignore an isolated palm.
+                        if (e.pointerCount == 2 && !isPen(e, 0) && !isPen(e, 1) &&
+                            !largeContact(e, 0) && !largeContact(e, 1) &&
+                            hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)) >= 32f * density) {
+                            ignored.clear()
+                            beginGesture(e)
+                        } else ignored.add(id)
+                    } else if (!gesture && fingerCount(e, -1) == 1 && !stylusOnly && tool != Tool.HAND) {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        startAction(e, idx, id, eraserEnd = false, finger = true, previous = previous)
                     } else {
                         beginGesture(e)
                     }
                 }
+                if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) sampleActiveInk(e, id)
                 velocity?.addMovement(e)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -1905,9 +2387,10 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 val id = e.getPointerId(idx)
                 val osCanceled = Build.VERSION.SDK_INT >= 33 && (e.flags and MotionEvent.FLAG_CANCELED) != 0
                 if (isPen(e, idx)) lastStylusTime = e.eventTime
+                if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) sampleActiveInk(e, id)
                 if (id == actionPointer && action != null) {
                     if (!actionIsFinger) recordPrediction(e)
-                    if (osCanceled && actionIsFinger) cancelAction()
+                    if (osCanceled && (actionIsFinger || action is SelDragAction || action is CropAdjustAction || action is CropAction)) cancelAction()
                     else endAction(e, idx)
                 } else if (gesture) {
                     if (osCanceled) endGesture(e, cancelled = true)
@@ -1922,6 +2405,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
+                previousTouch = null
                 val a = action
                 if (a != null && !actionIsFinger) recordPrediction(e)
                 if (a is InkAction && !a.finger && a.n >= 5 && a.screenTravel >= 12 * density) {
@@ -1935,6 +2419,14 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             }
         }
         return true
+    }
+
+    // Pointer changes also carry a position for the tip that is still down.
+    // Never switch the stroke to another finger or join across a lift here.
+    private fun sampleActiveInk(e: MotionEvent, changedId: Int) {
+        if (action !is InkAction || changedId == actionPointer) return
+        val active = e.findPointerIndex(actionPointer)
+        if (active >= 0) moveAction(e, active)
     }
 
     private fun releaseVelocity() {
@@ -1960,6 +2452,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private fun beginGesture(e: MotionEvent) {
         if (!gesture) {
             gesture = true
+            pinchDetected = false
             gStart = e.eventTime; gMaxFingers = 0; gMoved = 0f; gScaled = false
             gHasLargePalm = false; gMaxSpan = 0f
             gStartX = e.getX(e.actionIndex); gStartY = e.getY(e.actionIndex)
@@ -1969,12 +2462,19 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         resetGestureBaseline(e, -1)
     }
 
+    private fun touchTip(e: MotionEvent, idx: Int) = when (e.getToolType(idx)) {
+        MotionEvent.TOOL_TYPE_FINGER -> true
+        MotionEvent.TOOL_TYPE_UNKNOWN -> e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+        else -> false
+    }
+
+    private fun largeContact(e: MotionEvent, idx: Int) =
+        e.getTouchMajor(idx) > 32f * density || e.getTouchMinor(idx) > 24f * density
+
     private fun checkPalmTouch(e: MotionEvent) {
-        val majorLim = 32f * density
-        val minorLim = 24f * density
         for (i in 0 until e.pointerCount) {
             if (!isPen(e, i)) {
-                if (e.getTouchMajor(i) > majorLim || e.getTouchMinor(i) > minorLim) {
+                if (largeContact(e, i)) {
                     gHasLargePalm = true
                 }
             }
@@ -1998,7 +2498,9 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             if ((e.actionMasked == MotionEvent.ACTION_POINTER_UP || e.actionMasked == MotionEvent.ACTION_UP) && i == e.actionIndex) continue
             span += hypot(e.getX(i) - sx, e.getY(i) - sy)
         }
-        return floatArrayOf(sx, sy, span / c, c.toFloat())
+        centroid[0] = sx; centroid[1] = sy
+        centroid[2] = span / c; centroid[3] = c.toFloat()
+        return centroid
     }
 
     private fun resetGestureBaseline(e: MotionEvent, excludeId: Int) {
@@ -2029,10 +2531,16 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         val dx = g[0] - gCx; val dy = g[1] - gCy
         gMoved += abs(dx) + abs(dy)
         offX += dx; offY += dy
-        if (count >= 2 && gSpan > 8 * density && g[2] > 8 * density) {
-            val pinchActive = gScaled || (gStartSpan > 8 * density && (abs(g[2] - gStartSpan) > 8 * density || abs(g[2] / gStartSpan - 1f) > 0.045f))
-            if (pinchActive) {
-                val f = g[2] / gSpan
+        if (count >= 2 && g[2] > 8 * density) {
+            if (gStartSpan <= 8 * density) gStartSpan = g[2]
+            val start = !pinchDetected
+            if (abs(g[2] - gStartSpan) > 8 * density || abs(g[2] / gStartSpan - 1f) > 0.045f) {
+                pinchDetected = true
+            }
+            if (pinchDetected && gSpan > 8 * density) {
+                // Include motion before crossing the threshold. A slow pinch
+                // must end at the same scale as a single batched event.
+                val f = g[2] / if (start) gStartSpan else gSpan
                 val minS = if (isInfinite) fitScale * 0.16f else fitScale * 0.35f
                 val maxS = fitScale * 12f
                 val ns = (scale * f).coerceIn(minS, maxS)
@@ -2056,10 +2564,11 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     private fun endGesture(e: MotionEvent, cancelled: Boolean) {
         if (!gesture) return
         gesture = false
+        if (gScaled) invalidate()
         val dur = e.eventTime - gStart
         val tapSlop = if (selection != null && tool == Tool.LASSO) 6f * density else 22f * density
-        val tap = !cancelled && dur < 280 && gMoved < tapSlop && !gScaled
-        if (!readOnly) {
+        val tap = !cancelled && dur < 280 && gMoved < tapSlop && !pinchDetected
+        if (!readOnly && !cropCaptureMode) {
             val allowMultiTapUndo = Prefs.fingerTapUndo &&
                 !gHasLargePalm &&
                 gMaxSpan >= 8f * density &&
@@ -2128,13 +2637,14 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         if (pi < 0) return false
         val p = notebook!!.pages[pi]
         val x = docX(sx) - pageLeft[pi]; val y = docY(sy) - pageTop[pi]
-        for (i in p.items.lastIndex downTo 0) {
-            val it = p.items[i]
-            if (p.canEdit(it) && it is TapeItem) {
+        val nearby = p.candidates(RectF(x,y,x,y))
+        for (i in nearby.lastIndex downTo 0) {
+            val it = nearby[i]
+            if (it is TapeItem && p.canEdit(it)) {
                 if (Geo.distToSeg(x, y, it.x1, it.y1, it.x2, it.y2) <= it.thickness * 0.65f + 4f) {
-                    val before = ArrayList(p.items)
-                    p.items[i] = it.withRevealed(!it.revealed)
-                    commitItems(p, before)
+                    val index = if (nearby === p.items) i else p.items.lastIndexOf(it)
+                    if (index < 0) return false
+                    commitReplacement(p,index,it.withRevealed(!it.revealed))
                     return true
                 }
             }
@@ -2194,7 +2704,8 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
 
     // ---------------------------------------------------------------- actions
 
-    private fun startAction(e: MotionEvent, idx: Int, id: Int, eraserEnd: Boolean, finger: Boolean) {
+    private fun startAction(e: MotionEvent, idx: Int, id: Int, eraserEnd: Boolean, finger: Boolean,
+                            previous: TouchStrokeTail? = null) {
         val nb = notebook ?: return
         if (nb.pages.isEmpty()) return
         scroller.forceFinished(true)
@@ -2210,12 +2721,24 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 clearSelection()
                 val kind = when (t) { Tool.PEN -> StrokeKind.PEN; Tool.PENCIL -> StrokeKind.PENCIL; Tool.BALLPOINT -> StrokeKind.BALLPOINT; else -> StrokeKind.HIGHLIGHTER }
                 val pi = pageAtDoc(docX(sx), docY(sy)).coerceIn(0, nb.pages.size - 1)
+                if (!canInsert(nb.pages[pi])) {
+                    actionPointer = -1
+                    return
+                }
                 liveStroke.reset()
                 if (finger) requestUnbufferedDispatch(e)
                 predicting = !finger && e.actionMasked == MotionEvent.ACTION_DOWN && predictor != null
                 recordPrediction(e)
-                InkAction(pi, kind, strokeColor[kind.ordinal], strokeWidth[kind.ordinal], finger).also {
-                    addInk(it, sx, sy, pressureOf(e, idx, finger), e.eventTime)
+                InkAction(pi, kind, strokeColor[kind.ordinal], strokeWidth[kind.ordinal], finger).also { a ->
+                    addInk(a, sx, sy, pressureOf(e, idx, finger), e.eventTime)
+                    a.repairTouch = finger && kind != StrokeKind.HIGHLIGHTER && a.n == 1 &&
+                        e.actionMasked == MotionEvent.ACTION_DOWN && touchTip(e, idx) &&
+                        !largeContact(e, idx) && Prefs.joinSeparateTouches
+                    if (a.repairTouch && previous != null && previous.change.stroke.tip == a.tip &&
+                        previous.startsNear(nb.pages[pi], kind,
+                            a.color, a.width, e.eventTime, e.deviceId, scale, density, a.pts[0], a.pts[1])) {
+                        a.bridge = previous
+                    }
                 }
             }
             Tool.TAPE -> {
@@ -2253,18 +2776,26 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
     }
 
     private fun pressureOf(e: MotionEvent, idx: Int, finger: Boolean, h: Int = -1): Float {
-        if (finger) return 0.55f
+        if (finger) return PenFeel.TOUCH_FORCE
         val p = if (h >= 0) e.getHistoricalPressure(idx, h) else e.getPressure(idx)
-        return if (p.isFinite()) p.coerceIn(0.05f, 1f) else 0.55f
+        return if (p.isFinite()) p.coerceIn(PenFeel.MIN_FORCE, 1f) else PenFeel.TOUCH_FORCE
     }
 
     private fun addInk(a: InkAction, sx: Float, sy: Float, p: Float, time: Long, final: Boolean = false) {
         if (a.snapped || a.page !in pageLeft.indices || !sx.isFinite() || !sy.isFinite()) return
+        // UP reuses the last already-mapped sample. Never apply a curve twice.
+        var force = if (a.finger || final) p else a.feel.penForce(p)
         if (a.lastSx.isNaN()) {
             a.followX = sx
         } else {
             val step = hypot(sx - a.lastSx, sy - a.lastSy)
-            if (step == 0f || (!final && step < 0.25f)) return
+            // At low zoom the same fraction of a screen pixel can cover a
+            // whole corner on paper. Retain its samples even for a thick pen.
+            val minStep = (scale * 0.35f).coerceIn(0.06f, 0.25f)
+            if (step == 0f || (!final && step < minStep)) return
+            if (a.finger && !final && a.feel.speed > 0) {
+                force = a.feel.touchForce(a.pts[a.n * 3 - 1], step / density, time - a.lastSampleTime)
+            }
             a.screenTravel += step
             if (a.follow != WritingFollow.OFF && !gesture && !readOnly && (isInfinite || scale > fitScale)) {
                 val page = notebook?.pages?.getOrNull(a.page) ?: return
@@ -2301,7 +2832,11 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         // document coordinates loses fine movements thousands of pages in.
         val x = (sx - (pageLeft[a.page] * scale + offX)) / scale
         val y = (sy - (pageTop[a.page] * scale + offY)) / scale
-        a.add(x, y, p)
+        a.add(x, y, force)
+        a.bridge?.let { tail ->
+            if (!tail.observe((x - a.pts[0]) * scale / density, (y - a.pts[1]) * scale / density,
+                    time - actionStart)) a.bridge = null
+        }
     }
 
     private val holdRunnable = Runnable { checkHold() }
@@ -2316,8 +2851,10 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         }
         a.holdScheduled = false
         val shape = ShapeRecognizer.recognize(a.pts, a.n) ?: return
+        a.disableRepair()
         a.pts = shape; a.n = shape.size / 3; a.snapped = true
         a.constantWidth = true
+        a.tip = StrokeTip.AUTO
         liveStroke.reset()
         confirmHaptic()
         overlay?.invalidate()
@@ -2325,6 +2862,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
 
     private fun consumeInk(a: InkAction, e: MotionEvent, idx: Int, final: Boolean) {
         if (a.snapped) return
+        if (a.repairTouch && (!touchTip(e, idx) || largeContact(e, idx))) a.disableRepair()
         for (h in 0 until e.historySize) {
             addInk(a, e.getHistoricalX(idx, h), e.getHistoricalY(idx, h),
                 pressureOf(e, idx, a.finger, h), e.getHistoricalEventTime(h))
@@ -2384,29 +2922,21 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             }
             is SelDragAction -> {
                 updateSelDrag(a, e.getX(idx), e.getY(idx))
-                if (a.mode == 0) postOnAnimation(selectionAutoPanRunnable)
-                overlay?.invalidate()
+                val wasShared = a.outsidePane
+                if (a.mode == 0) {
+                    a.outsidePane = selection?.let { listener?.onSelectionDrag(it, a.pointerX, a.pointerY, a.grip, false) } == true
+                    if (!wasShared) removeCallbacks(selectionAutoPanRunnable)
+                    val edge = 56f * density
+                    if (!a.outsidePane && (a.pointerX < edge || a.pointerX > width-edge ||
+                        a.pointerY < edge || a.pointerY > height-edge)) postOnAnimation(selectionAutoPanRunnable)
+                }
+                if (!wasShared || !a.outsidePane) overlay?.invalidate()
             }
             is CropAction -> {
                 a.ex = e.getX(idx); a.ey = e.getY(idx)
                 overlay?.invalidate()
             }
-            is CropAdjustAction -> {
-                val dx = e.getX(idx) - a.sx
-                val dy = e.getY(idx) - a.sy
-                val crop = a.crop
-                when (a.mode) {
-                    0 -> {
-                        crop.sx = a.left + dx; crop.ex = a.right + dx
-                        crop.sy = a.top + dy; crop.ey = a.bottom + dy
-                    }
-                    1 -> { crop.sx = a.left + dx; crop.sy = a.top + dy; crop.ex = a.right; crop.ey = a.bottom }
-                    2 -> { crop.sx = a.left; crop.sy = a.top + dy; crop.ex = a.right + dx; crop.ey = a.bottom }
-                    3 -> { crop.sx = a.left + dx; crop.sy = a.top; crop.ex = a.right; crop.ey = a.bottom + dy }
-                    else -> { crop.sx = a.left; crop.sy = a.top; crop.ex = a.right + dx; crop.ey = a.bottom + dy }
-                }
-                overlay?.invalidate()
-            }
+            is CropAdjustAction -> adjustCrop(a, e.getX(idx), e.getY(idx))
             is TextTapAction -> {
                 if (hypot(e.getX(idx) - a.sx, e.getY(idx) - a.sy) > 12 * density) a.moved = true
             }
@@ -2480,22 +3010,23 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 consumeInk(a, e, idx, final = true)
                 removeCallbacks(holdRunnable)
                 val page = nb.pages.getOrNull(a.page)
-                if (a.n > 0 && page != null) {
-                    if (Prefs.scribbleErase && !a.snapped && a.kind != StrokeKind.HIGHLIGHTER && tryScribbleErase(page, a.pts, a.n)) {
+                if (a.n > 0 && page != null && canInsert(page)) {
+                    if (trialPen == null && Prefs.scribbleErase && !a.snapped && a.kind != StrokeKind.HIGHLIGHTER && tryScribbleErase(page, a.pts, a.n)) {
                         action = null
                         confirmHaptic()
                         listener?.onScribbleErased()
                     } else {
-                        commitStroke(page, a)
+                        commitStroke(page, a, e)
                     }
                 }
             }
             is TapeAction -> {
+                moveAction(e, idx)
                 if (!a.moved) {
                     tryToggleTapeAt(a.sx, a.sy)
                 } else {
                     val page = nb.pages.getOrNull(a.page)
-                    if (page != null) {
+                    if (page != null && canInsert(page)) {
                         val before = ArrayList(page.items)
                         page.items.add(TapeItem(a.x1, a.y1, a.x2, a.y2, tapeThickness, tapeColor, false))
                         action = null
@@ -2515,15 +3046,42 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 listener?.onErased()
                 hoverX = Float.NaN
             }
-            is LassoAction -> finishLasso(a)
-            is SelDragAction -> finishSelDrag(a)
+            is LassoAction -> {
+                if (a.pts[a.pts.size - 2] != e.getX(idx) || a.pts.last() != e.getY(idx)) moveAction(e, idx)
+                finishLasso(a)
+            }
+            is SelDragAction -> {
+                val s = selection
+                val x = e.getX(idx); val y = e.getY(idx)
+                updateSelDrag(a, x, y)
+                action = null
+                val sent = a.mode == 0 && s != null && listener?.onSelectionDrag(s, x, y, a.grip, true) == true
+                listener?.onDragEnd()
+                if (!sent) {
+                    s?.releasePreview()
+                    finishSelDrag(a)
+                } else if (landing == null) {
+                    excluded = null; excludedPage = null
+                    invalidate()
+                    selection?.let { listener?.onSelectionChanged(selectionScreenRect(it)) }
+                }
+            }
             is CropAction -> {
+                a.ex = e.getX(idx); a.ey = e.getY(idx)
                 pendingCrop = a
+                listener?.onCropFrameChanged(cropBounds(a))
                 overlay?.invalidate()
             }
-            is CropAdjustAction -> overlay?.invalidate()
-            is TextTapAction -> if (!a.moved) handleTextTap(a.sx, a.sy)
+            is CropAdjustAction -> {
+                adjustCrop(a,e.getX(idx),e.getY(idx))
+                listener?.onCropFrameChanged(cropBounds(a.crop))
+            }
+            is TextTapAction -> {
+                moveAction(e, idx)
+                if (!a.moved) handleTextTap(a.sx, a.sy)
+            }
             is HandAction -> {
+                if (a.lx != e.getX(idx) || a.ly != e.getY(idx)) moveAction(e, idx)
                 if (!a.moved) {
                     tryToggleTapeAt(a.sx, a.sy)
                 } else {
@@ -2556,13 +3114,15 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             if (y < minY) minY = y; if (y > maxY) maxY = y
         }
         val diag = hypot(maxX - minX, maxY - minY)
+        // A tiny zigzag in a zoomed-out character can span many page units.
+        if (diag * scale < 12f * density) return false
         val box = RectF(minX - 1.5f, minY - 1.5f, maxX + 1.5f, maxY + 1.5f)
         val nearTol = max(5.5f, diag * 0.14f)
         // Downsample scribble polyline for fast segment-proximity checks
         val scStep = max(1, n / 48)
         val toRemove = HashSet<PageItem>()
-        for (it in page.items) {
-            if (!page.canEdit(it) || it !is Stroke || it.count == 0) continue
+        for (it in page.candidates(box)) {
+            if (it !is Stroke || it.count == 0 || !page.canEdit(it)) continue
             if (!RectF.intersects(it.bounds, box)) continue
             val sampleStep = max(1, it.count / 24)
             var sampled = 0
@@ -2617,7 +3177,13 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             for ((page, before) in a.before) { page.items = ArrayList(before); page.touch() }
             invalidate()
         }
-        if (a is SelDragAction) { excluded = null; excludedPage = null; invalidate() }
+        if (a is CropAdjustAction) adjustCrop(a,a.sx,a.sy)
+        if (a is SelDragAction) {
+            selection?.releasePreview()
+            excluded = null; excludedPage = null; invalidate()
+            listener?.onDragEnd()
+            selection?.let { listener?.onSelectionChanged(selectionScreenRect(it)) }
+        }
         action = null
         actionPointer = -1
         predicting = false
@@ -2633,18 +3199,28 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         val py = if (a.lastY.isNaN()) sy else a.lastY
         a.lastX = sx; a.lastY = sy
         val r = eraserSizeDp * density / scale
-        val pi = pageAtDoc(docX(sx), docY(sy), strict = !isInfinite)
-        if (pi < 0) return
-        val ox = pageLeft[pi] * scale + offX; val oy = pageTop[pi] * scale + offY
-        erasePageSegment(pi, (px - ox) / scale, (py - oy) / scale, (sx - ox) / scale, (sy - oy) / scale, r, a.before)
+        val pages = notebook?.pages ?: return
+        val from = pageAtDoc(docX(px), docY(py))
+        val to = pageAtDoc(docX(sx), docY(sy))
+        if (from < 0 || to < 0) return
+        for (pi in min(from, to)..max(from, to)) {
+            val ox = pageLeft[pi] * scale + offX; val oy = pageTop[pi] * scale + offY
+            if (!isInfinite && (max(px, sx) < ox || min(px, sx) > ox + pages[pi].width * scale ||
+                    max(py, sy) < oy || min(py, sy) > oy + pages[pi].height * scale)) continue
+            erasePageSegment(pi, (px - ox) / scale, (py - oy) / scale, (sx - ox) / scale, (sy - oy) / scale, r, a.before)
+        }
     }
 
     private fun strokeHit(s: Stroke, ax: Float, ay: Float, bx: Float, by: Float, r: Float): Boolean {
         val pts = s.points; val tol = r + s.width * 0.5f; val n = s.count
         if (n <= 0) return false
         if (n == 1) return Geo.distToSeg(pts[0], pts[1], ax, ay, bx, by) < tol
+        val left = min(ax, bx) - tol; val right = max(ax, bx) + tol
+        val top = min(ay, by) - tol; val bottom = max(ay, by) + tol
         for (i in 1 until n) {
             val p0 = (i - 1) * 3; val p1 = i * 3
+            if (max(pts[p0], pts[p1]) < left || min(pts[p0], pts[p1]) > right ||
+                max(pts[p0+1], pts[p1+1]) < top || min(pts[p0+1], pts[p1+1]) > bottom) continue
             if (Geo.segToSegDist(pts[p0], pts[p0 + 1], pts[p1], pts[p1 + 1], ax, ay, bx, by) < tol) return true
         }
         return false
@@ -2721,20 +3297,55 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         min(crop.sx, crop.ex), min(crop.sy, crop.ey), max(crop.sx, crop.ex), max(crop.sy, crop.ey),
     )
 
-    private fun hitCrop(crop: CropAction, sx: Float, sy: Float): Int? {
-        val r = cropBounds(crop)
-        val hr = 24f * density
-        val corners = listOf(r.left to r.top, r.right to r.top, r.left to r.bottom, r.right to r.bottom)
-        corners.forEachIndexed { i, (x, y) -> if (hypot(sx - x, sy - y) <= hr) return i + 1 }
-        return if (RectF(r).apply { inset(-12f * density, -12f * density) }.contains(sx, sy)) 0 else null
+    private fun hitCrop(crop: CropAction, sx: Float, sy: Float) =
+        FrameHandles.hit(cropBounds(crop), sx, sy, density, false, 12f)
+
+    private fun adjustCrop(a: CropAdjustAction, x: Float, y: Float) {
+        val dx = x-a.sx; val dy = y-a.sy
+        val minW = min(14*density, a.right-a.left)
+        val minH = min(14*density, a.bottom-a.top)
+        val m = a.mode
+        with(a.crop) {
+            sx = when(m) {
+                0 -> a.left + dx
+                1,3,FrameHandles.LEFT -> min(a.left + dx,a.right-minW)
+                else -> a.left
+            }
+            ex = when(m) {
+                0 -> a.right + dx
+                2,4,FrameHandles.RIGHT -> max(a.right + dx,a.left+minW)
+                else -> a.right
+            }
+            sy = when(m) {
+                0 -> a.top + dy
+                1,2,FrameHandles.TOP -> min(a.top + dy,a.bottom-minH)
+                else -> a.top
+            }
+            ey = when(m) {
+                0 -> a.bottom + dy
+                3,4,FrameHandles.BOTTOM -> max(a.bottom + dy,a.top+minH)
+                else -> a.bottom
+            }
+        }
+        overlay?.invalidate()
     }
 
-    private fun finishCrop(a: CropAction) {
-        val nb = notebook ?: return
-        if (nb.pages.isEmpty()) return
-        val sr = RectF(min(a.sx, a.ex), min(a.sy, a.ey), max(a.sx, a.ex), max(a.sy, a.ey))
-        if (sr.width() < 14 * density || sr.height() < 14 * density) return
-        val pi = pageAtDoc(docX(sr.centerX()), docY(sr.centerY())).coerceIn(0, nb.pages.size - 1)
+    // Keep the frame adjustable until we actually have a region to deliver.
+    fun confirmCropCapture(onInvalid: (String) -> Unit = {}): Boolean {
+        fun reject(message: String): Boolean {
+            onInvalid(message)
+            return false
+        }
+        if (inputInProgress) return reject("请先松开选框再完成摘录")
+        val sr = pendingCrop?.let(::cropBounds) ?: return reject("请先框选摘录区域")
+        val target = listener ?: return reject("当前页面不可用，请重新打开笔记")
+        val nb = notebook ?: return reject("当前笔记不可用")
+        if (nb.pages.isEmpty() || pageLeft.size != nb.pages.size || pageTop.size != nb.pages.size ||
+            scale <= 0f || !scale.isFinite()) return reject("页面正在调整，请稍后重试")
+        if (sr.width() < 14 * density || sr.height() < 14 * density)
+            return reject("选框太小，请拖动边角扩大范围")
+        val pi = pageAtDoc(docX(sr.centerX()), docY(sr.centerY()))
+        if (pi !in nb.pages.indices) return reject("请将选框移到页面内")
         val p = nb.pages[pi]
         val ox = pageLeft[pi]; val oy = pageTop[pi]
         val pr = RectF(
@@ -2743,11 +3354,15 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             docX(sr.right) - ox,
             docY(sr.bottom) - oy,
         )
-        if (!isInfinite) {
-            if (!pr.intersect(0f, 0f, p.width, p.height)) return
-        }
-        if (pr.width() < 6f || pr.height() < 6f) return
-        listener?.onCropCaptured(pi, pr)
+        if (!isInfinite && !pr.intersect(0f, 0f, p.width, p.height))
+            return reject("请将选框移到页面内")
+        if (pr.width() < 6f || pr.height() < 6f || !pr.width().isFinite() || !pr.height().isFinite())
+            return reject("页面内的摘录范围太小，请扩大选框")
+        target.cropDestinationError(pi)?.let { return reject(it) }
+        pendingCrop = null
+        overlay?.invalidate()
+        target.onCropCaptured(pi, pr)
+        return true
     }
 
     // ---------------------------------------------------------------- lasso / selection
@@ -2771,7 +3386,7 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         val polyBounds = RectF(poly[0], poly[1], poly[0], poly[1])
         for (i in 0 until n) polyBounds.union(poly[i * 2], poly[i * 2 + 1])
         val sel = ArrayList<PageItem>()
-        for (it in page.items) {
+        for (it in page.candidates(polyBounds)) {
             if (!page.canEdit(it) || !RectF.intersects(it.bounds, polyBounds)) continue
             val inside = when (it) {
                 is Stroke -> {
@@ -2795,7 +3410,9 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         if (pi < 0) return
         val p = notebook!!.pages[pi]
         val x = docX(sx) - pageLeft[pi]; val y = docY(sy) - pageTop[pi]
-        val hit = p.items.lastOrNull { p.canEdit(it) && (it is ImageItem || it is TextItem || it is TapeItem) && it.bounds.contains(x, y) }
+        val hit = p.candidates(RectF(x, y, x, y)).lastOrNull {
+            it !is Stroke && p.canEdit(it) && it.bounds.contains(x, y)
+        }
         if (hit != null) { setSelection(Selection(pi, listOf(hit))); return }
         listener?.onLassoTap(pi, x, y, sx, sy)
     }
@@ -2805,18 +3422,15 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         if (pi < 0) return
         val p = notebook!!.pages[pi]
         val x = docX(sx) - pageLeft[pi]; val y = docY(sy) - pageTop[pi]
-        val existing = p.items.lastOrNull { p.canEdit(it) && it is TextItem && RectF(it.bounds).apply { inset(-6f, -6f) }.contains(x, y) } as TextItem?
-        listener?.onTextRequest(pi, existing, x, y)
+        val existing = p.candidates(RectF(x-6, y-6, x+6, y+6)).lastOrNull {
+            it is TextItem && p.canEdit(it) && it.bounds.apply { inset(-6f, -6f) }.contains(x, y)
+        } as TextItem?
+        if (existing != null || canInsert(p)) listener?.onTextRequest(pi, existing, x, y)
     }
 
     private fun hitSelection(s: Selection, sx: Float, sy: Float): Int? {
         val r = selectionScreenRect(s); r.inset(-6 * density, -6 * density)
-        val hr = 22 * density
-        if (canRotateSelection(s) && hypot(sx - r.centerX(), sy - (r.top - 22 * density)) < hr) return 5
-        val corners = listOf(r.left to r.top, r.right to r.top, r.left to r.bottom, r.right to r.bottom)
-        corners.forEachIndexed { i, (x, y) -> if (hypot(sx - x, sy - y) < hr) return i + 1 }
-        val inner = RectF(r); inner.inset(-28 * density, -28 * density)
-        return if (inner.contains(sx, sy)) 0 else null
+        return FrameHandles.hit(r,sx,sy,density,canRotateSelection(s),28f)
     }
 
     private fun beginSelDrag(s: Selection, hit: Int, sx: Float, sy: Float): Action {
@@ -2826,17 +3440,27 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
             2 -> b.left to b.bottom
             3 -> b.right to b.top
             4 -> b.left to b.top
+            FrameHandles.LEFT -> b.right to b.centerY()
+            FrameHandles.RIGHT -> b.left to b.centerY()
+            FrameHandles.TOP -> b.centerX() to b.bottom
+            FrameHandles.BOTTOM -> b.centerX() to b.top
             else -> b.centerX() to b.centerY()
         }
         excludedPage = notebook!!.pages[s.page]
         excluded = s.items.toHashSet()
         invalidate()
         listener?.onSelectionChanged(null)
-        return SelDragAction(hit, ax, ay, sx, sy)
+        return SelDragAction(hit, ax, ay, sx, sy).apply {
+            if (hit == 0 && !b.isEmpty) {
+                val screen = selectionScreenRect(s)
+                grip.set((sx - screen.left) / screen.width(), (sy - screen.top) / screen.height())
+            }
+        }
     }
 
     private fun updateSelDrag(a: SelDragAction, sx: Float, sy: Float) {
         val s = selection ?: return
+        if (a.pointerX != sx || a.pointerY != sy) a.preview=null
         a.pointerX = sx
         a.pointerY = sy
         when (a.mode) {
@@ -2844,7 +3468,17 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
                 (sx - a.sx - (offX - a.startOffX)) / scale,
                 (sy - a.sy - (offY - a.startOffY)) / scale,
             )
-            5 -> {
+            FrameHandles.LEFT, FrameHandles.RIGHT -> {
+                val delta = (sx-a.sx) * (if (a.mode == FrameHandles.LEFT) -1f else 1f)
+                val f = 1f + delta / (s.bounds.width()*scale).coerceAtLeast(1f)
+                a.m.setScale(f.coerceIn(.08f,12f),1f,a.ax,a.ay)
+            }
+            FrameHandles.TOP, FrameHandles.BOTTOM -> {
+                val delta = (sy-a.sy) * (if (a.mode == FrameHandles.TOP) -1f else 1f)
+                val f = 1f + delta / (s.bounds.height()*scale).coerceAtLeast(1f)
+                a.m.setScale(1f,f.coerceIn(.08f,12f),a.ax,a.ay)
+            }
+            FrameHandles.ROTATE -> {
                 val cxScreen = (a.ax + pageLeft[s.page]) * scale + offX
                 val cyScreen = (a.ay + pageTop[s.page]) * scale + offY
                 val a0 = atan2((a.sy - cyScreen).toDouble(), (a.sx - cxScreen).toDouble())
@@ -2865,32 +3499,68 @@ class InkCanvasView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet?
         }
     }
 
+    // Keep type editable: horizontal pulls wrap text, vertical pulls change the font
+    // size. Scale the centre line of a stroke without changing its pen width.
+    private fun stretch(item: PageItem, a: SelDragAction): PageItem {
+        val matrix = a.m
+        val r = RectF(item.bounds)
+        matrix.mapRect(r)
+        if (item is TextItem) {
+            val factor = r.height()/item.bounds.height().coerceAtLeast(1f)
+            val text = TextItem(item.text, r.left, r.top, r.width().coerceAtLeast(32f),
+                (item.fontSize*factor).coerceIn(6f,120f),item.color).inherit(item)
+            PageRenderer.layoutText(text)
+            if (a.mode == FrameHandles.TOP) {
+                return TextItem(text.text,text.x,r.bottom-text.measuredHeight,text.boxWidth,text.fontSize,text.color)
+                    .inherit(text).also { PageRenderer.layoutText(it) }
+            }
+            return text
+        }
+        if (item is TapeItem) {
+            // Preserve the opposite edge, including the rounded ends of horizontal or vertical tape.
+            val thickness = min(item.thickness, min(r.width(),r.height())/1.2f)
+            val across = if (item.x1 == item.x2 || item.y1 == item.y2) min(r.width(),r.height())/1.2f else thickness
+            val pad=across*.6f
+            val left=r.left+pad; val right=r.right-pad
+            val top=r.top+pad; val bottom=r.bottom-pad
+            return TapeItem(if(item.x1<=item.x2) left else right, if(item.y1<=item.y2) top else bottom,
+                if(item.x1<=item.x2) right else left, if(item.y1<=item.y2) bottom else top,
+                across,item.color,item.revealed).inherit(item)
+        }
+        if (item is Stroke) {
+            val src = RectF(item.bounds)
+            val pad = item.width
+            if (src.width() > 2*pad+.001f && src.height() > 2*pad+.001f && r.width() > 2*pad && r.height() > 2*pad) {
+                src.inset(pad,pad); r.inset(pad,pad)
+                val fit = Matrix().apply { setRectToRect(src,r, Matrix.ScaleToFit.FILL) }
+                return Stroke(item.kind,item.color,pad,(item.transformed(fit) as Stroke).points).inherit(item)
+            }
+            return Stroke(item.kind,item.color,pad,(item.transformed(matrix) as Stroke).points).inherit(item)
+        }
+        return item.transformed(matrix)
+    }
+
     private fun finishSelDrag(a: SelDragAction) {
         removeCallbacks(selectionAutoPanRunnable)
         val hadExcl = excluded != null || excludedPage != null
         excluded = null; excludedPage = null
         val s = selection ?: run { if (hadExcl) invalidate(); return }
         val page = notebook?.pages?.getOrNull(s.page) ?: run { if (hadExcl) invalidate(); return }
-        if (a.m.isIdentity) {
-            page.touch(); invalidate()
+        if (readOnly || s.items.any { !page.canEdit(it) } || a.m.isIdentity) {
+            invalidate()
             listener?.onSelectionChanged(selectionScreenRect(s))
             return
         }
-        val before = ArrayList(page.items)
-        val newItems = ArrayList<PageItem>()
-        for (it in s.items) {
-            val i = page.items.indexOf(it)
-            val t = it.transformed(a.m)
-            if (t is TextItem) PageRenderer.layoutText(t)
-            if (i >= 0) page.items[i] = t
-            newItems.add(t)
-        }
         action = null
-        commitItems(page, before)
-        setSelection(Selection(s.page, newItems))
+        replaceSelection(page, s) {
+            val t = if (a.mode >= FrameHandles.LEFT) a.preview ?: stretch(it,a) else it.transformed(a.m)
+            if (t is TextItem) PageRenderer.layoutText(t)
+            t
+        }
     }
 
     override fun onDetachedFromWindow() {
+        if (action is SelDragAction) cancelAction()
         super.onDetachedFromWindow()
         removeCallbacks(holdRunnable)
         removeCallbacks(selectionAutoPanRunnable)

@@ -212,17 +212,31 @@ class Store:
         with self.lock, self.db:
             if expected != self.version:
                 raise RuntimeError("内容已变化，请重新同步")
-            changed = {
-                k for k in self.data.keys() | updated.keys() if self.data.get(k) != updated.get(k)
-            }
+            changed = {k for k, v in updated.items() if self.data.get(k) != v}
+            changed.update(self.data.keys() - updated.keys())
             if changed:
-                for d in {k.split("/")[0] for k in changed}:
-                    root = self.data.get(d + "/e")
-                    if root:
-                        self.db.execute(
-                            "insert into versions(at,name,data) values(?,?,?)",
-                            (stamp(), root["name"], zlib.compress(packed(subset(self.data, d)), 1)),
-                        )
+                # Publish only after SQLite commits. Unmodified records are
+                # already isolated from caller-owned mutable dictionaries.
+                next_data = self.data.copy()
+                for key in changed:
+                    if key in updated:
+                        next_data[key] = copy.deepcopy(updated[key])
+                    else:
+                        next_data.pop(key)
+                # During sync many documents can change together. Collect
+                # previous revisions in one pass over the library.
+                documents = {k.partition("/")[0] for k in changed}
+                versions = {d: {} for d in documents if d + "/e" in self.data}
+                if versions:
+                    for key, value in self.data.items():
+                        version = versions.get(key.partition("/")[0])
+                        if version is not None:
+                            version[key] = value
+                    self.db.executemany(
+                        "insert into versions(at,name,data) values(?,?,?)",
+                        ((stamp(), old[d + "/e"]["name"], zlib.compress(packed(old), 1))
+                         for d, old in versions.items()),
+                    )
                 self.db.execute("delete from versions where seq <= (select max(seq)-300 from versions)")
                 self.db.executemany(
                     "delete from records where k=?", [(k,) for k in changed if k not in updated]
@@ -237,5 +251,6 @@ class Store:
                 )
             self.db.commit()
             if changed:
-                self.data = copy.deepcopy(updated)
+                self.data = next_data
                 self.version += 1
+            return changed

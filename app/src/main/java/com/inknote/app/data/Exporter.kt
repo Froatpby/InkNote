@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.text.Layout
 import android.text.StaticLayout
@@ -12,6 +13,7 @@ import android.text.TextPaint
 import androidx.core.content.FileProvider
 import com.inknote.app.ink.PageRenderer
 import com.inknote.app.ink.PdfPages
+import com.inknote.app.ink.PdfTile
 import com.inknote.app.model.Notebook
 import com.inknote.app.model.Page
 import java.io.File
@@ -127,18 +129,48 @@ object Exporter {
         pdf: PdfPages?,
         outFile: File,
     ): Pair<Int, Int>? {
+        val bmp = renderCroppedRegion(page, region, dir, pdf) ?: return null
+        try {
+            outFile.parentFile?.mkdirs()
+            FileOutputStream(outFile).buffered().use { writePng(bmp, it) }
+            return bmp.width to bmp.height
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    /** Callers displaying a preview can own the pixels directly, without a
+     * temporary PNG, a second decode or a full-size intermediate thumbnail. */
+    internal fun renderCroppedRegion(
+        page: Page, region: android.graphics.RectF, dir: File?, pdf: PdfPages?,
+        thumbnail: Boolean = false,
+    ): Bitmap? {
         val rw = region.width()
         val rh = region.height()
-        if (rw < 4f || rh < 4f) return null
+        if (rw < 4f || rh < 4f || !rw.isFinite() || !rh.isFinite()) return null
         val maxScale = min(2000f / rw, 2200f / rh)
         var scale = min(3.0f, maxScale)
         if (rw * scale < 160f) scale = min(160f / rw, maxScale)
+        if (thumbnail) scale *= 0.5f
         val outW = (rw * scale).roundToInt().coerceIn(16, 2000)
         val outH = (rh * scale).roundToInt().coerceIn(16, 2200)
-        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val pdfBmp = if (!page.isInfinite) {
-            renderPdfBackground(page, pdf, (page.contentWidth * scale).roundToInt().coerceIn(400, 2400))
+        val tile = if (!page.isInfinite && page.pdfIndex >= 0) {
+            val paper = RectF(page.marginLeft, page.marginTop, page.width - page.marginRight, page.height - page.marginBottom)
+            val clip = RectF(region)
+            if (clip.intersect(paper)) PdfTile(clip, paper, (clip.height()*scale).roundToInt().coerceIn(1,outH))
+            else null
         } else null
+        val pdfBmp = tile?.let {
+            val width = (it.area.width()*scale).roundToInt().coerceIn(1,outW)
+            pdf?.renderSoftware(page.pdfIndex, width, it)
+                ?: throw java.io.IOException("无法读取第 ${page.pdfIndex + 1} 页 PDF 背景")
+        }
+        val bmp = try {
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        } catch (failure: Throwable) {
+            pdfBmp?.recycle()
+            throw failure
+        }
         try {
             val c = Canvas(bmp)
             c.drawColor(page.bgColor)
@@ -148,15 +180,16 @@ object Exporter {
             if (page.isInfinite) {
                 PageRenderer.drawInfiniteRegion(c, page, region, dir, forExport = true)
             } else {
-                PageRenderer.drawPage(c, page, pdfBmp, dir, forExport = true)
+                PageRenderer.drawBackground(c, page, pdfBmp, pdfArea = tile?.area)
+                PageRenderer.drawInfiniteItems(c, page, region, dir, null, forExport = true)
             }
             c.restore()
-            outFile.parentFile?.mkdirs()
-            FileOutputStream(outFile).use { writePng(bmp, it) }
-            return outW to outH
+            return bmp
+        } catch (failure: Throwable) {
+            bmp.recycle()
+            throw failure
         } finally {
             pdfBmp?.recycle()
-            bmp.recycle()
         }
     }
 

@@ -21,9 +21,10 @@ internal object Practice {
             .put("answer", JSONObject().put("name", "本次作答"))
             .put("solution", JSONObject().put("name", "解析"))).toString()
 
-    fun root(book: Notebook) = book.pages.firstNotNullOfOrNull { page ->
+    fun root(book: Notebook) = root(book.id, book.pages)
+    private fun root(id: String, pages: List<Page>) = pages.firstNotNullOfOrNull { page ->
         Knowledge.meta(page.layerState).optString("practice").takeIf { it.isNotBlank() }
-    } ?: book.id
+    } ?: id
 
     fun clean(source: Notebook, keepAll: Boolean = false): Notebook {
         val root = root(source)
@@ -48,7 +49,7 @@ internal object Practice {
     }
 
     private fun rounds(root: String) = Repo.all().filter { e ->
-        e.type == EntryType.NOTEBOOK && e.id != root && Repo.loadNotebook(e.id)?.let { root(it) == root } == true
+        e.type == EntryType.NOTEBOOK && e.id != root && Repo.loadIndex(e.id)?.let { root(it.id,it.pages) == root } == true
     }.sortedByDescending { it.created }
 
     fun show(a: Activity, source: Notebook, at: Int, open: (String) -> Unit, compare: (String) -> Unit) {

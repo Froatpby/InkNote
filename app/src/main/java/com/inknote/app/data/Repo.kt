@@ -114,8 +114,10 @@ object Repo {
     @Synchronized
     fun starred(): List<LibEntry> = entries.values.filter { !it.isTrashed && it.starred }
 
+    internal const val RECENT_LIMIT = 20
+
     @Synchronized
-    fun recent(limit: Int = 20): List<LibEntry> =
+    fun recent(limit: Int = RECENT_LIMIT): List<LibEntry> =
         entries.values.filter { !it.isTrashed && it.type != EntryType.FOLDER }.sortedByDescending { it.modified }.take(limit)
 
     private fun hasPdf(id: String): Boolean =
@@ -460,6 +462,7 @@ object Repo {
         Prefs.clearSplitMemory(id)
         Prefs.clearSplitMemoryByRightId(id)
         Prefs.forgetSplitPages(id)
+        android.util.AtomicFile(scratchFile(com.inknote.app.App.instance, id)).delete()
     }
 
     private fun dirSize(f: File): Long {
@@ -503,9 +506,9 @@ object Repo {
 
     fun formatBytes(bytes: Long): String = when {
         bytes < 1024L -> "$bytes B"
-        bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
-        bytes < 1024L * 1024L * 1024L -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
-        else -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.getDefault(), "%.1f KB", bytes / 1024.0)
+        bytes < 1024L * 1024L * 1024L -> String.format(java.util.Locale.getDefault(), "%.2f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format(java.util.Locale.getDefault(), "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     }
 
     /** Exports the entire local library (index + notebooks + markdown + xmind) into a standard ZIP archive. */
@@ -717,6 +720,18 @@ object Repo {
     fun mdFile(id: String) = File(root, "md/$id.md")
     fun xmindFile(id: String) = File(root, "xmind/$id.xmind")
 
+    /** Search, backlinks and study lists do not need ordinary handwriting. */
+    internal fun loadIndex(id: String): NotebookSerializer.Index? = synchronized(lockFor(id)) {
+        val file = File(notebookDir(id), "notebook.bin")
+        if (!file.isFile) return@synchronized null
+        try {
+            file.inputStream().use { NotebookSerializer.readIndex(id, it) }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
     fun loadNotebook(id: String): Notebook? {
         synchronized(lockFor(id)) {
             val f = File(notebookDir(id), "notebook.bin")
@@ -735,6 +750,19 @@ object Repo {
     private fun lockFor(id: String): Any = nbLocks.computeIfAbsent(id) { Any() }
 
     fun nextSaveSeq(id: String): Long = nbSeqGen.computeIfAbsent(id) { AtomicLong(0L) }.incrementAndGet()
+
+    /** Study updates must never write back a snapshot from an earlier scan. */
+    internal fun updateStoredBook(id: String, change: (Notebook) -> Boolean): Notebook {
+        val result = synchronized(lockFor(id)) {
+            val book = checkNotNull(loadNotebook(id)) { "笔记已移除" }
+            if (!change(book)) return book
+            check(saveNotebookBytesOrdered(id, NotebookSerializer.write(book), nextSaveSeq(id), true)) { "笔记已更新或移除" }
+            markReplaced(id)
+            book
+        }
+        touch(id)
+        return result
+    }
 
     fun saveNotebook(nb: Notebook) = saveNotebookBytes(nb.id, NotebookSerializer.write(nb))
 
@@ -797,3 +825,6 @@ object Repo {
         return uri.lastPathSegment?.substringAfterLast('/')
     }
 }
+
+internal fun scratchFile(context: Context, owner: String): File =
+    File(context.noBackupFilesDir, "scratch-" + java.util.UUID.nameUUIDFromBytes(owner.toByteArray()) + ".bin")

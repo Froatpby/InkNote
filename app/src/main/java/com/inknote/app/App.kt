@@ -17,10 +17,15 @@ data class SplitMemory(
     val reversed: Boolean = false,
 )
 
+// Dynamic pane limits are measured by the editor. Only guard corrupt persisted ratios here.
+internal fun Float.validSplitRatio() = if (isFinite()) coerceIn(.01f, .99f) else .5f
+
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_NO)
+        com.inknote.app.ui.Palette.load()
         com.inknote.app.data.Exchange.recover(filesDir)
         com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(this)
         Repo.init(this)
@@ -30,6 +35,9 @@ class App : Application() {
         lateinit var instance: App
             private set
         val io = Executors.newFixedThreadPool(3)
+        // Keep confirmations ahead of queued thumbnail work and bound the
+        // number of simultaneous high-resolution bitmap allocations.
+        internal val excerpts = Executors.newSingleThreadExecutor()
         val saveExec = Executors.newSingleThreadExecutor()
         val main = Handler(Looper.getMainLooper())
 
@@ -64,9 +72,19 @@ object Prefs {
         }
         set(value) = sp().edit().putString("writingFollow", value.name).apply()
 
+    var rackHidden: Boolean
+        get() = sp().getBoolean("rackHidden",false)
+        set(v) = sp().edit().putBoolean("rackHidden",v).apply()
+
     var stylusOnly: Boolean
         get() = sp().getBoolean("stylusOnly", true)
         set(v) = sp().edit().putBoolean("stylusOnly", v).apply()
+
+    // Opt in separately from 1.6's automatic repair. A real UP ends the
+    // stroke by default, even after upgrading with the old setting enabled.
+    var joinSeparateTouches: Boolean
+        get() = sp().getBoolean("joinSeparateTouches", false)
+        set(v) = sp().edit().putBoolean("joinSeparateTouches", v).apply()
 
     var fingerTapUndo: Boolean
         get() = sp().getBoolean("fingerTapUndo", true)
@@ -100,7 +118,7 @@ object Prefs {
                 kind = kind,
                 rightId = obj.optString("rightId", ""),
                 vertical = obj.optBoolean("vertical", false),
-                ratio = obj.optDouble("ratio", 0.5).toFloat().coerceIn(0.26f, 0.74f),
+                ratio = obj.optDouble("ratio", 0.5).toFloat().validSplitRatio(),
                 reversed = obj.optBoolean("reversed", false),
             )
         } catch (_: Exception) {
@@ -117,7 +135,7 @@ object Prefs {
                 put("kind", mem.kind)
                 put("rightId", mem.rightId)
                 put("vertical", mem.vertical)
-                put("ratio", mem.ratio.coerceIn(0.26f, 0.74f).toDouble())
+                put("ratio", mem.ratio.validSplitRatio().toDouble())
                 put("reversed", mem.reversed)
                 put("ts", System.currentTimeMillis())
             }
@@ -174,6 +192,10 @@ object Prefs {
     var mdFontScale: Float
         get() = sp().getFloat("mdFontScale", 1f)
         set(v) = sp().edit().putFloat("mdFontScale", v).apply()
+
+    internal fun editTools(edit: android.content.SharedPreferences.Editor.() -> Unit) {
+        sp().edit().apply(edit).apply()
+    }
 
     fun getInt(key: String, def: Int) = sp().getInt(key, def)
     fun putInt(key: String, v: Int) = sp().edit().putInt(key, v).apply()
