@@ -4,6 +4,7 @@ import android.app.*
 import android.graphics.RectF
 import android.view.*
 import android.widget.*
+import androidx.core.widget.doAfterTextChanged
 import com.inknote.app.App
 import com.inknote.app.data.*
 import com.inknote.app.model.*
@@ -96,8 +97,6 @@ internal object PdfReader {
 }
 
 internal object ContentSearch {
-    // A page with no content stream is skipped by PDFTextStripper. Preserve
-    // its slot so later hits still navigate to the correct notebook page.
     internal fun pdfText(doc: PDDocument): JSONArray {
         val pages = JSONArray()
         repeat(doc.numberOfPages) { pages.put("") }
@@ -117,7 +116,7 @@ internal object ContentSearch {
     private val cache get()=File(App.instance.cacheDir,"content-index").apply { mkdirs() }
     private fun textIndex(f:File,name:String,build:()->JSONArray):JSONArray {
         val index=File(cache,name+".json")
-        val key=f.lastModified().toString()+"-"+f.length()
+        val key=Repo.stamp(f).toString()
         runCatching {
             if(index.exists()) {
                 val data=JSONObject(index.readText())
@@ -125,7 +124,9 @@ internal object ContentSearch {
             }
         }
         val rows=build()
-        Repo.atomicWrite(index,JSONObject().put("key",key).put("rows",rows).toString().toByteArray())
+        try {
+            Repo.atomicWrite(index,JSONObject().put("key",key).put("rows",rows).toString().toByteArray())
+        } catch (_:java.io.IOException) { }
         return rows
     }
     private fun indexed(e:LibEntry):JSONArray {
@@ -167,8 +168,9 @@ internal object ContentSearch {
                             if(item is TextItem) add(item.text,label,Knowledge.ref(id,p.id,item.bounds))
                             if(item.meta.isNotBlank()) {
                                 val m=Knowledge.meta(item.meta)
+                                m.optJSONObject(StudyFigures.KEY)?.let { add(StudyFigures.contents(it),label,Knowledge.ref(id,p.id,item.bounds)) }
                                 for (kind in Study.Kind.entries) {
-                                    val record = Study.record(m, kind) ?: continue
+                                    val record = m.optJSONObject(kind.key) ?: Study.record(m, kind) ?: continue
                                     add(listOf("question","answer","reason").joinToString(" ") { record.optString(it) },
                                         kind.label+" · "+label,Knowledge.ref(id,p.id,item.bounds))
                                 }
@@ -181,25 +183,37 @@ internal object ContentSearch {
             rows
         }
     }
-    fun dialog(a:Activity,initial:String,only:String?=null,go:((JSONObject)->Unit)?=null) {
+    fun dialog(a:Activity,initial:String,only:String?=null,
+               go:((String, List<JSONObject>, Int)->Unit)?=null) {
         val query=EditText(a).apply { hint="输入关键词";setText(initial);isSingleLine=true }
         val info=TextView(a).apply { text="搜索已有文字、书签、标签和节点，不识别手写与图片。" }
         val results=ListView(a)
+        val empty=ArrayAdapter<String>(a,android.R.layout.simple_list_item_1,emptyList())
+        fun clearResults() {
+            results.onItemClickListener=null
+            if(results.adapter!==empty) results.adapter=empty
+        }
         val box=LinearLayout(a).apply { orientation=LinearLayout.VERTICAL;setPadding(32,0,32,0)
             addView(query);addView(info);addView(results,-1,(a.resources.displayMetrics.heightPixels*.48f).toInt()) }
         val dlg=AlertDialog.Builder(a).setTitle(if(only==null) "书架全文搜索" else "文档内搜索")
             .setView(box).setPositiveButton("搜索",null).setNegativeButton("关闭",null).show()
         val generation=java.util.concurrent.atomic.AtomicInteger()
         dlg.setOnDismissListener { generation.incrementAndGet() }
+        query.doAfterTextChanged {
+            generation.incrementAndGet()
+            clearResults()
+            info.text=if(it.isNullOrBlank()) "输入关键词以搜索文字、书签、标签和节点" else "点击搜索或按回车键"
+        }
         fun search() {
             val term=query.text.toString().trim()
             if(term.isEmpty())return
             val g=generation.incrementAndGet()
-            info.text="正在更新本地文字索引…";results.adapter=null
+            info.text="正在更新本地文字索引…"
+            clearResults()
             App.bg {
                 val hits=mutableListOf<Pair<String,JSONObject>>()
                 var errors=0
-                val documents=if(only==null) Repo.all() else listOfNotNull(Repo.getActive(only))
+                val documents=if(only==null) Repo.shelfEntries() else listOfNotNull(Repo.getActive(only))
                 for(e in documents) {
                     if(g!=generation.get()) return@bg
                     if(e.type==EntryType.FOLDER) continue
@@ -217,13 +231,13 @@ internal object ContentSearch {
                     } catch(_:Exception) { errors++ }
                 }
                 App.ui {
-                    if(!dlg.isShowing || g!=generation.get()) return@ui
-                    info.text="匹配 "+hits.size+" 项"+if(errors>0) " · $errors 份未索引" else ""
+                    if(a.isFinishing || a.isDestroyed || !dlg.isShowing || g!=generation.get()) return@ui
+                    info.text=a.getString(com.inknote.app.R.string.content_matches,hits.size,
+                        if(errors>0) a.getString(com.inknote.app.R.string.content_skipped,errors) else "")
                     results.adapter=ArrayAdapter(a,android.R.layout.simple_list_item_1,hits.map { it.first })
                     results.setOnItemClickListener { _,_,i,_->
                         dlg.dismiss()
-                        val ref=hits[i].second
-                        if(go!=null) go(ref) else Knowledge.open(a,ref,term)
+                        if(go!=null) go(term,hits.map { it.second },i) else Knowledge.open(a,hits[i].second,term)
                     }
                 }
             }

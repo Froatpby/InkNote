@@ -34,7 +34,6 @@ internal object AnnotationSummary {
                     is ImageItem -> Mark(i, if (Knowledge.meta(item.meta).has("source")) "摘录" else "图片", null, item.bounds)
                 }
             }
-            // Collapse adjacent strokes of the same tool and colour, never an entire page of handwriting.
             for ((key, group) in marks.groupBy { it.type to it.color }) {
                 var last: Mark? = null
                 for (m in group.sortedBy { it.rect.top }) {
@@ -54,9 +53,11 @@ internal object AnnotationSummary {
             if (src.optBoolean("summary")) continue
             val ref = src.optJSONObject("source") ?: continue
             if (ref.optString("doc") != book.id) continue
-            val i = pages[ref.optString("page")] ?: continue
-            val v = ref.optString("region").split(',').mapNotNull { it.toFloatOrNull() }
-            if (v.size == 4 && v.all { it.isFinite() }) result.add(Mark(i, "摘录", null, RectF(v[0], v[1], v[2], v[3])))
+            for (part in Knowledge.sourceParts(ref)) {
+                val i = pages[part.optString("page")] ?: continue
+                val v = part.optString("region").split(',').mapNotNull { it.toFloatOrNull() }
+                if (v.size == 4 && v.all { it.isFinite() }) result.add(Mark(i, "摘录", null, RectF(v[0], v[1], v[2], v[3])))
+            }
         }
         return result.filter { m ->
             val p = book.pages[m.index]
@@ -67,7 +68,7 @@ internal object AnnotationSummary {
 
     fun show(a: Activity, book: Notebook, jump: (String, RectF) -> Unit, open: (String) -> Unit) {
         a.prepare("正在按页整理批注和摘录…", {
-            collect(book, Repo.all().asSequence().filter { it.type == EntryType.NOTEBOOK && it.id != book.id }
+            collect(book, Repo.shelfEntries().asSequence().filter { it.type == EntryType.NOTEBOOK && it.id != book.id }
                 .mapNotNull { Repo.loadNotebook(it.id) })
         }) { marks ->
             if (marks.isEmpty()) a.notice("这份文档还没有可见批注")
@@ -181,7 +182,6 @@ internal object AnnotationSummary {
         dialog.show(); adapter.updateTitle()
     }
 
-    // The summary contains only PNG crops. Embed them without an extra page rasterization.
     private fun writeClips(a: Activity, book: Notebook, files: Map<String, File>): File {
         val out = File(Exporter.exportDir(a), Exporter.safeFileName(book.title + "_" + newId().take(6), "pdf"))
         PDDocument().use { document ->

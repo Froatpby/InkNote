@@ -1,16 +1,16 @@
 package com.inknote.app.model
 
 import android.graphics.RectF
+import java.util.BitSet
 import kotlin.math.floor
 
-/** Each item is stored once, in the smallest grid that fits its bounds.
- * A normal excerpt is wider than a handwriting cell. Keeping it in a second
- * grid avoids a full-page scan on boards made up mostly of clippings. */
-internal class PageIndex {
+internal class PageIndex(infinite: Boolean = true) {
     var size = 0
         private set
-    private val grids = arrayOf(Grid(256f), Grid(512f), Grid(2048f))
+    private val grids = if (infinite) arrayOf(Grid(256f), Grid(512f), Grid(2048f))
+        else arrayOf(Grid(48f), Grid(128f), Grid(512f))
     private val overflow = ArrayList<Int>()
+    private val order = BitSet()
     private var previous: List<PageItem>? = null
 
     private class Grid(val step: Float) {
@@ -64,7 +64,6 @@ internal class PageIndex {
     private fun indexBounds(item: PageItem): RectF {
         val box = item.bounds
         if (item is TapeItem) {
-            // Include the wider tap target used by tryToggleTapeAt.
             val pad = item.thickness * .05f + 4f
             box.inset(-pad,-pad)
         }
@@ -85,14 +84,18 @@ internal class PageIndex {
         if (old is Stroke && replacement is Stroke && old.points === replacement.points &&
             old.width == replacement.width) return true
         val box = indexBounds(old)
-        // A paragraph may have been measured after it entered overflow.
         if (grids.none { it.remove(box,i) } && !overflow.remove(i)) return false
         if (replacement != null) add(replacement,i)
         return true
     }
 
-    // Buckets hold positions, so a large reorder falls back to a fresh index.
-    // Appends are picked up lazily by query().
+    fun updateLast(index: Int, previous: Stroke, items: List<PageItem>): Boolean {
+        if (index != size - 1 || items.size !in index..size) return false
+        if (!replace(index, previous, items.getOrNull(index))) return false
+        size = items.size
+        return true
+    }
+
     fun reconcile(before: List<PageItem>, items: List<PageItem>): Boolean {
         if (before.size < size || size - items.size > 64) return false
         previous = null
@@ -108,7 +111,6 @@ internal class PageIndex {
     }
 
     fun query(items: List<PageItem>, region: RectF): List<PageItem> {
-        // At overview zoom a linear scan beats looking up thousands of cells.
         if (region.width() / 256f * (region.height() / 256f) > 4096f) return items
         var changed = size != items.size
         while (size < items.size) {
@@ -122,6 +124,18 @@ internal class PageIndex {
         if (overflow.size >= limit) return items
         val hits = ArrayList(overflow)
         for (grid in grids) if (!grid.gather(hits,limit)) return items
+        if (hits.size >= 256 && hits.size >= items.size / 128) {
+            order.clear()
+            for (index in hits) order.set(index)
+            val result = ArrayList<PageItem>(hits.size)
+            var index = order.nextSetBit(0)
+            while (index >= 0) {
+                result.add(items[index])
+                index = order.nextSetBit(index + 1)
+            }
+            previous = result
+            return result
+        }
         hits.sort()
         return hits.map { items[it] }.also { previous = it }
     }

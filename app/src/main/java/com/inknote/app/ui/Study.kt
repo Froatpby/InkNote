@@ -3,8 +3,8 @@ package com.inknote.app.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.*
-import android.graphics.pdf.PdfDocument
 import android.widget.*
+import androidx.core.widget.doAfterTextChanged
 import com.inknote.app.App
 import com.inknote.app.data.*
 import com.inknote.app.ink.PdfPages
@@ -12,28 +12,37 @@ import com.inknote.app.model.*
 import org.json.JSONObject
 import java.io.File
 
-/** Review data is attached to a selected item and follows it to the other device. */
 internal object Study {
     internal data class Card(val book:String, val page:String, val item:String, val title:String,
                              val data:JSONObject, val origin:String, val preview:File?) {
         var workbook:String?=null
-        // Shared by a review session so turning a card over never rescans the library.
+        var snapshot:File?=null
+        var captureSource:JSONObject?=null
+        var sourceLabel:String?=null
         var clipFiles:Map<String,Map<String,File>> = emptyMap()
-        val key get() = if (item.startsWith("legacy_")) "$page/$item" else item
+        val key get() = data.optString("exerciseKey").ifBlank {
+            if (item.startsWith("legacy_")) "$page/$item" else item
+        }
+    }
+    internal data class Question(val key:String,val title:String,val image:File?,val card:Card,
+                                 val current:Boolean=false,val bookmarked:Boolean=false,val face:Card?=null,
+                                 val editedAnswer:Boolean=false) {
+        val hasSolution get() = card.workbook!=null || card.data.optString("answer").isNotBlank()
     }
     internal class Shelf {
         val generation = Repo.libraryGeneration.get()
         val documents = mutableListOf<LibEntry>()
         val cards = mutableListOf<Card>()
+        val removedSources = mutableListOf<Card>()
         val excerpts = mutableListOf<Card>()
-        val pageCounts = mutableMapOf<String,Int>()
         val workbooks = linkedMapOf<String,String>()
+        val questions = linkedMapOf<String,MutableList<Question>>()
+        fun wrongDeck() = questions.values.flatMap { group -> group.map { it.card } }
     }
     enum class Kind(val key:String,val label:String) {
         REVIEW("reviewCard","复习卡片"), WRONG("wrongQuestion","错题本")
     }
 
-    // A 1.3 record had only one question. Do not duplicate a marked mistake in today's reviews.
     private val legacy = listOf("question","answer","reason","mistake","due","interval")
     private fun legacyKind(meta: JSONObject): Kind? = when {
         !meta.has("question") -> null
@@ -52,11 +61,23 @@ internal object Study {
         return next.toString()
     }
 
-    fun edit(a:Activity,meta:JSONObject,kind:Kind,initial:String,save:(String,Boolean)->Unit) {
+    fun edit(a:Activity,meta:JSONObject,kind:Kind,initial:String,canCrop:Boolean,
+             preview:()->Bitmap?,save:(String,Boolean)->Unit) {
         val existing=record(meta,kind)
         val data=existing ?: JSONObject()
         val wrong=kind == Kind.WRONG
-        val layout=LinearLayout(a).apply { orientation=LinearLayout.VERTICAL;setPadding(34,0,34,0) }
+        val pad=UiKit.dp(a,20f)
+        val layout=LinearLayout(a).apply {
+            orientation=LinearLayout.VERTICAL
+            setPadding(pad,0,pad,0)
+            isFocusableInTouchMode=true
+        }
+        val picture=ImageView(a).apply { contentDescription="选区预览" }
+        val status=TextView(a).apply { text="正在生成预览…";gravity=android.view.Gravity.CENTER }
+        if(existing==null) layout.addView(FrameLayout(a).apply {
+            addView(picture,-1,-1)
+            addView(status,-1,-1)
+        },-1,minOf(UiKit.dp(a,248f),a.resources.displayMetrics.heightPixels/3))
         fun field(h:String,value:String)=EditText(a).apply { hint=h;setText(value);layout.addView(this) }
         val q=field(if(wrong) "题目" else "卡片标题",data.optString("question",initial))
         val answer=field(if(wrong) "正确答案与解析（选填）" else "核对时显示的提示或解析（选填）",data.optString("answer"))
@@ -69,34 +90,98 @@ internal object Study {
         }
         val d=AlertDialog.Builder(a).setTitle(if(wrong) "错题本 · 记录错题" else "复习卡片")
             .setView(ScrollView(a).apply { addView(layout) })
-            .setPositiveButton("保存") { _,_->finish(false) }
+            .setPositiveButton(if(existing==null) "确认添加" else "保存") { _,_->finish(false) }
             .setNegativeButton("取消",null)
-        if(existing!=null) d.setNeutralButton(if(wrong) "移出错题本" else "移除卡片") { _,_->
-            save(update(meta,kind,null),false)
+        if(existing!=null) d.setNeutralButton(if(wrong) "解除错题标记" else "移除卡片") { _,_->
+            AlertDialog.Builder(a).setTitle(if(wrong) "解除错题标记？" else "移除这张卡片？")
+                .setMessage(if(wrong) "原笔记上的错题标记和记录将移除。已经生成的错题页和练习笔迹仍会保留。"
+                    else "卡片的背面、遮挡和复习进度会一同移除。原笔记和错题仍会保留。")
+                .setNegativeButton("取消",null).setPositiveButton(if(wrong) "解除" else "移除") { _,_ ->
+                    save(update(meta,kind,null),false)
+                }.show()
         } else d.setNeutralButton(if(wrong) "保存并练习" else "保存并遮挡") { _,_->finish(true) }
-        d.show()
+        val dialog=d.show()
+        dialog.window?.setLayout(minOf(UiKit.dp(a,740f),(a.resources.displayMetrics.widthPixels*.95f).toInt()),-2)
+        if(existing!=null) return
+        val buttons=listOf(dialog.getButton(AlertDialog.BUTTON_POSITIVE),dialog.getButton(AlertDialog.BUTTON_NEUTRAL))
+        buttons.forEach { it.isEnabled=false }
+        App.bg {
+            val bmp=runCatching(preview).getOrNull()
+            App.ui {
+                if(!dialog.isShowing || a.isFinishing || a.isDestroyed) bmp?.recycle()
+                else if(bmp==null) status.text="选区预览失败，请重新选择"
+                else {
+                    picture.setImageBitmap(bmp)
+                    if(wrong && canCrop) {
+                        val trim=a.command("裁剪题目",com.inknote.app.R.drawable.ic_crop) {
+                            ScanSheet(a,bmp,false).preview(PhotoCrop.read(data)) { crop,result ->
+                                data.put("questionCrop",crop.json())
+                                picture.setImageBitmap(result)
+                            }
+                        }
+                        layout.addView(trim,1,LinearLayout.LayoutParams(-2,-2).apply { gravity=android.view.Gravity.END })
+                    }
+                    status.visibility=android.view.View.GONE
+                    buttons.forEach { it.isEnabled=true }
+                }
+            }
+        }
     }
 
     internal fun scan(kind: Kind, pickingAnswer:Boolean=false): Shelf {
         val result = Shelf()
         val clips=mutableMapOf<String,MutableMap<String,File>>()
         val solutions=hashSetOf<Pair<String,String>>()
+        val removed=mutableMapOf<String,Set<String>>()
+        val locations=ExcerptLocations()
+        val originals=mutableMapOf<Pair<String,String>,JSONObject>()
+        val linked=mutableListOf<Pair<Card,JSONObject>>()
         for (e in Repo.all().filter { it.type==EntryType.NOTEBOOK }.sortedByDescending { it.modified }) {
             val book = Repo.loadIndex(e.id) ?: continue
+            locations.add(e.id,e.name,book.pages)
             val source = WrongBooks.source(book.id,book.pages)
             if (source != null) {
                 result.workbooks.putIfAbsent(source,book.id)
-                result.pageCounts[book.id]=book.pages.count { p ->
-                    val key=WrongBooks.key(p,book.id)
-                    if(key!=null && p.layerState.contains(SolutionSheet.LAYER)) solutions.add(book.id to key)
-                    key!=null
+                if(kind==Kind.WRONG && result.workbooks[source]==book.id)
+                    removed[source]=WorkbookDeletion.removed(book.id,book.pages)
+                for((i,p) in book.pages.withIndex()) {
+                    val state=Knowledge.meta(p.layerState)
+                    val key=WrongBooks.key(state,book.id) ?: continue
+                    if(book.hasItems(p,SolutionSheet.LAYER)) solutions.add(book.id to key)
+                    if(kind!=Kind.WRONG || result.workbooks[source]!=book.id) continue
+                    val photo=p.items.firstOrNull { it is ImageItem && it.layer=="base" } as? ImageItem
+                    val file=photo?.fileName?.takeIf { File(it).name==it }?.let { File(Repo.notebookDir(book.id),it) }
+                    val label=p.bookmarkLabel.ifBlank { "第 ${i+1} 题" }
+                    val stored=JSONObject().put("question",label).put("answer",state.optString("answerText"))
+                        .put("reason",state.optString("answerReason"))
+                    val fallback=Card(book.id,p.id,key,label,stored,source,file)
+                    val face=if(photo!=null && file!=null) {
+                        val review=Knowledge.meta(photo.meta).optJSONObject(Kind.REVIEW.key)
+                        Card(book.id,p.id,photo.uid,label,review ?: JSONObject(),source,file)
+                    } else null
+                    result.questions.getOrPut(source) { mutableListOf() }
+                        .add(Question(key,label,file,fallback,i==book.lastPage,p.bookmarked,face,state.optBoolean("editedAnswer")))
                 }
             }
             else result.documents.add(e)
             for ((i,p) in book.pages.withIndex()) for (item in p.items) {
                 if (item.meta.isEmpty()) continue
                 val meta = Knowledge.meta(item.meta)
-                val data = record(meta,kind)
+                val captured=meta.has("captureOwner")
+                val data = meta.optJSONObject(kind.key) ?: record(meta,kind)
+                if(kind==Kind.REVIEW && data!=null && data.has("exerciseKey")) {
+                    if(source!=null && item is ImageItem && item.layer=="base" &&
+                        File(item.fileName).name==item.fileName && data.optString("exerciseKey")==WrongBooks.key(p,book.id)) {
+                        val card=Card(book.id,p.id,item.uid,e.name+" · 第 "+(i+1)+" 题",data,source,
+                            File(Repo.notebookDir(book.id),item.fileName))
+                        card.captureSource=meta.optJSONObject("source")
+                        if(card.captureSource==null) linked.add(card to Knowledge.meta(p.layerState))
+                        result.cards.add(card)
+                    }
+                    continue
+                }
+                if(captured && (kind!=Kind.WRONG || meta.optString("captureOwner")!=book.id ||
+                        WrongBooks.key(p,book.id)!=item.uid)) continue
                 val ref = meta.optJSONObject("source")
                 val excerpt = item is ImageItem && ref != null && !meta.optBoolean("summary")
                 if (data==null && !excerpt) continue
@@ -107,20 +192,57 @@ internal object Study {
                     File(Repo.notebookDir(e.id),item.fileName) else null
                 if(kind==Kind.REVIEW && image!=null) clips.getOrPut(item.uid) { mutableMapOf() }[e.id]=image
                 val card = Card(e.id,p.id,item.uid,title,data ?: JSONObject().put("question",title),origin,image)
+                card.captureSource=ref
+                if(ref!=null && kind==Kind.REVIEW) originals[e.id to item.uid]=ref
                 if (data!=null) result.cards.add(card)
-                if (excerpt && (pickingAnswer || (data==null && p.canEdit(item)))) result.excerpts.add(card)
+                if (excerpt && !captured && (pickingAnswer || (data==null && p.canEdit(item)))) result.excerpts.add(card)
+            }
+        }
+        for((card,state) in linked) {
+            val id=state.optString("questionBook")
+            val page=state.optString("questionPage")
+            if(id.isNotBlank() && page.isNotBlank()) card.captureSource=
+                originals[id to state.optString("questionItem")] ?: Knowledge.ref(id,page)
+        }
+        for(card in result.excerpts.asSequence()+result.cards.asSequence()) {
+            if(card.sourceLabel==null) card.sourceLabel=card.captureSource?.let(locations::label)
+        }
+        if(kind==Kind.WRONG && removed.isNotEmpty()) {
+            result.cards.removeAll { card ->
+                val deleted=card.key in removed[card.origin].orEmpty()
+                if(deleted) result.removedSources.add(card)
+                deleted
             }
         }
         for (card in result.cards) {
             card.workbook=result.workbooks[card.origin]?.takeIf { (it to card.key) in solutions }
             if(kind==Kind.REVIEW) card.clipFiles=clips
         }
+        if(kind==Kind.WRONG) {
+            val byOrigin=result.cards.groupBy { it.origin }
+            for(origin in result.questions.keys + byOrigin.keys) {
+                val pages=result.questions.getOrPut(origin) { mutableListOf() }
+                val remaining=linkedMapOf<String,Card>()
+                for(card in byOrigin[origin].orEmpty()) { remaining.putIfAbsent(card.key,card) }
+                for((i,q) in pages.withIndex()) {
+                    val card=remaining.remove(q.key) ?: q.card
+                    if(q.editedAnswer) {
+                        card.data.put("answer",q.card.data.optString("answer")).put("reason",q.card.data.optString("reason"))
+                    }
+                    card.snapshot=q.image
+                    card.workbook=result.workbooks[origin]?.takeIf { (it to q.key) in solutions }
+                    pages[i]=q.copy(card=card,title=card.data.optString("question").ifBlank { q.title })
+                }
+                for(card in remaining.values)
+                    pages.add(Question(card.key,card.data.optString("question",card.title),card.preview,card))
+            }
+        }
         return result
     }
 
-    // The saved source is a fast path. A move across panes preserves the item
-    // identifier, so the library index can still resolve older or moved questions.
     fun questionRecord(state:JSONObject,origin:String,key:String):JSONObject? {
+        if(state.optBoolean("editedAnswer")) return JSONObject()
+            .put("answer",state.optString("answerText")).put("reason",state.optString("answerReason"))
         val source=state.optString("questionBook")
         if (source.isNotEmpty() && Repo.getActive(source)!=null) {
             val page=Repo.loadIndex(source)?.pages?.find { it.id==state.optString("questionPage") }
@@ -132,79 +254,166 @@ internal object Study {
 
     fun practice(a: Activity, kind: Kind, book: String, page: String, item: String, focus: Boolean=true) {
         a.prepare("正在准备练习…",{ scan(kind) }) { shelf ->
-            val card = shelf.cards.find { it.book==book && it.page==page && it.item==item }
+            fun refresh() {
+                (a as? AppearanceActivity)?.studyHome?.takeIf { it.isShowing && it.kind==kind }?.render(shelf)
+            }
+            refresh()
+            val card = (shelf.cards.asSequence()+shelf.removedSources.asSequence())
+                .find { it.book==book && it.page==page && it.item==item }
             if (card==null) a.notice("未找到这条记录，请重新选择")
             else if (kind==Kind.WRONG) WrongBooks.open(a,shelf,card.origin,card.key,focus)
-            else practiceDeck(a,listOf(card)) {}
+            else practiceDeck(a,listOf(card),::refresh)
         }
     }
 
-    fun show(a:Activity,kind:Kind) = StudyHome(a,kind).show()
+    fun show(a:Activity,kind:Kind) {
+        val host=a as? AppearanceActivity
+        host?.studyHome?.let {
+            if(it.isShowing && it.kind==kind) { it.reload(); return }
+            it.dismiss()
+        }
+        val home=StudyHome(a,kind)
+        host?.studyHome=home
+        home.show()
+    }
 
-    fun pickExcerpt(a:Activity,title:String,candidates:List<Card>,picked:(Card)->Unit) {
+    fun pickExcerpt(a:Activity,title:String,candidates:List<Card>,preview:Kind?=null,
+                    fromFile:(()->Unit)?=null,picked:(Card)->Unit) {
         if (candidates.isEmpty()) {
+            if(fromFile!=null) { fromFile();return }
             a.notice("还没有可选的摘录，请用顶栏剪刀框选内容")
             return
         }
         val labels=candidates.mapIndexed { i,card ->
-            val origin=Repo.getActive(card.origin)?.name?.takeIf { card.origin!=card.book }
-            "摘录 ${i+1}    "+(origin ?: card.title)+"\n"+(if(origin==null) "第 ${i+1} 份摘录" else "收录于 "+card.title)
+            val source=card.sourceLabel
+            if(source!=null) "摘录 ${i+1}    来源 $source\n收录于 ${card.title}"
+            else "摘录 ${i+1}    ${card.title}\n第 ${i+1} 份摘录"
         }
-        AlertDialog.Builder(a).setTitle(title)
-            .setAdapter(StudyRows(a,labels,candidates.map { it.preview })) { _,i -> picked(candidates[i]) }
-            .setNegativeButton("取消",null).show()
+        var indices=candidates.indices.toList()
+        fun rows()=StudyRows(a,indices.map { labels[it] },indices.map { candidates[it].preview },preservePageNumbers=true)
+        val builder=AlertDialog.Builder(a).setTitle(title)
+            .setAdapter(rows(),null)
+            .setNegativeButton("取消",null)
+        val search=EditText(a).apply {
+            hint="搜索书名、来源页或摘录编号"; isSingleLine=true; textSize=15f
+        }
+        val info=TextView(a).apply { text=title; textSize=18f; paint.isFakeBoldText=true }
+        builder.setCustomTitle(a.column().apply {
+            isFocusableInTouchMode=true
+            addView(info);addView(search)
+        })
+        if(fromFile!=null) builder.setNeutralButton("从文件摘录") { _,_ -> fromFile() }
+        val picker=builder.show()
+        picker.window?.setLayout(minOf(UiKit.dp(a,720f),(a.resources.displayMetrics.widthPixels*.95f).toInt()),-2)
+        picker.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        val terms=labels.map(ExcerptLocations::searchable)
+        search.doAfterTextChanged {
+            val term=ExcerptLocations.searchable(it.toString())
+            indices=labels.indices.filter { i -> terms[i].contains(term,true) }
+            info.text=if(indices.isEmpty()) "没有匹配的摘录" else a.getString(com.inknote.app.R.string.study_result_count,title,indices.size,labels.size)
+            picker.listView.adapter=rows()
+        }
+        picker.listView.setOnItemClickListener { _,_,i,_ ->
+            val card=candidates[indices.getOrNull(i) ?: return@setOnItemClickListener]
+            fun accept(selected:Card) {
+                if(!picker.isShowing) return
+                picker.dismiss()
+                picked(selected)
+            }
+            if(preview==null) accept(card) else ExcerptPreview.show(a,card,preview) { selected,_ -> accept(selected) }
+        }
     }
 
-    fun addFromShelf(a:Activity,kind:Kind,shelf:Shelf,origin:String?=null,added:()->Unit={}) {
+    fun addFromShelf(a:Activity,kind:Kind,shelf:Shelf,origin:String?=null) {
         val wrong=kind==Kind.WRONG
         val choices=shelf.excerpts.filter { origin==null || it.origin==origin }
         val title=if(wrong) "选择题目摘录" else "选择卡片正面"
-        pickExcerpt(a,title,choices) { card ->
+        val fromFile:(()->Unit)?=if(wrong) ({ StudyCapture.choose(a,shelf,origin) }) else null
+        pickExcerpt(a,title,choices,kind,fromFile) { card ->
             save(a,card,kind,create=true,change={ data ->
-                data.put("question",card.title).put("origin",card.origin)
+                data.put("question",card.data.optString("question",card.title)).put("origin",card.origin)
+                if(wrong) card.data.optJSONObject("questionCrop")?.let { data.put("questionCrop",it) }
                 if(!wrong) data.put("due",0L)
             }) {
-                added()
                 practice(a,kind,card.book,card.page,card.item)
             }
         }
     }
 
-    fun practiceDeck(a:Activity,cards:List<Card>,onGraded:()->Unit) {
-        fun turn(index:Int) {
-            val card=cards.getOrNull(index) ?: return a.notice("本轮已完成")
-            ReviewSheet.open(a,card,index,cards.size) {
-                onGraded()
-                turn(index+1)
-            }
-        }
-        turn(0)
+    fun practiceDeck(a:Activity,cards:List<Card>,onFinish:()->Unit) {
+        if(cards.isEmpty()) return onFinish()
+        ReviewRound(a,cards,onFinish).start()
     }
-    fun actions(a:Activity,shelf:Shelf) {
-        val cards=shelf.cards
+    fun actions(a:Activity,shelf:Shelf,cards:List<Card> = shelf.wrongDeck()) {
+        if (cards.isEmpty()) return a.notice("没有可整理的错题")
         a.chooseItem("错题整理",listOf("逐题查看与解析","随机重做","导出错题 PDF（无答案）","导出错题 PDF（含解析）")) {
             when(it) {
-                0 -> reviewWrong(a,cards,0)
-                1 -> reviewWrong(a,cards.shuffled(),0)
-                else -> export(a,shelf,it==3)
+                0 -> reviewWrong(a,shelf,cards,0)
+                1 -> reviewWrong(a,shelf,cards.shuffled(),0)
+                else -> export(a,cards,it==3)
             }
         }
     }
 
-    /** Merge with the current metadata so a review never replaces the other study record. */
-    internal fun save(a:Activity, card:Card, kind:Kind, create:Boolean=false, change:(JSONObject)->Unit, done:()->Unit) {
+    fun linkQuestion(a:Activity,q:Question,done:()->Unit) {
+        val face=q.face ?: return a.notice("请先打开错题本生成题面")
+        if(face.data.has("exerciseKey")) {
+            done()
+            practice(a,Kind.REVIEW,face.book,face.page,face.item)
+            return
+        }
+        AlertDialog.Builder(a).setTitle("制作复习卡片").setMessage(
+            "「${q.title}」将使用错题本里的题面和解析，练习笔迹不会带入。删除这道错题也会删除关联卡片。")
+            .setNegativeButton("取消",null)
+            .setPositiveButton("确认制卡") { _,_ ->
+                save(a,face,Kind.REVIEW,create=true,exerciseKey=q.key,change={ data ->
+                    data.put("origin",face.origin).put("question",q.title).put("due",0L)
+                        .put("answer",q.card.data.optString("answer")).put("exerciseKey",q.key).put("followAnswer",true)
+                }) {
+                    done()
+                    a.notice("已加入复习卡片")
+                    (a as? AppearanceActivity)?.studyHome?.reload()
+                }
+            }.show()
+    }
+
+    fun manageCard(a:Activity,card:Card,done:()->Unit) {
+        val meta=JSONObject().put(Kind.REVIEW.key,card.data)
+        fun refresh() {
+            done()
+            (a as? AppearanceActivity)?.studyHome?.reload()
+        }
+        edit(a,meta,Kind.REVIEW,card.title,false,{ null }) { raw,_ ->
+            val changed=Knowledge.meta(raw).optJSONObject(Kind.REVIEW.key)
+            if(changed==null) save(a,card,Kind.REVIEW,remove=true,change={},done=::refresh)
+            else save(a,card,Kind.REVIEW,change={ data ->
+                if(data.optBoolean("followAnswer") && changed.optString("answer")!=card.data.optString("answer"))
+                    data.remove("followAnswer")
+                data.put("question",changed.optString("question")).put("answer",changed.optString("answer"))
+            },done=::refresh)
+        }
+    }
+
+    internal fun save(a:Activity, card:Card, kind:Kind, create:Boolean=false, exerciseKey:String?=null,
+                      remove:Boolean=false,failed:()->Unit={},
+                      change:(JSONObject)->Unit, done:()->Unit) {
         val live=(a as? EditorActivity)?.openStudyBook(card.book)
         var saved: JSONObject? = null
         fun apply(nb:Notebook):Boolean {
             val page=checkNotNull(nb.pages.find { it.id==card.page })
             val item=checkNotNull(page.items.find { it.uid==card.item })
-            if (create) check(page.canEdit(item))
+            if (create) {
+                if(exerciseKey==null) check(page.canEdit(item))
+                else check(kind==Kind.REVIEW && item.layer=="base" && WrongBooks.key(page,nb.id)==exerciseKey &&
+                    WrongBooks.source(nb)==card.origin)
+                check(item is ImageItem && card.preview?.name==item.fileName && card.preview.isFile)
+            }
             val m=Knowledge.meta(item.meta)
             val existing=record(m,kind)
             val data=if(create) { check(existing==null); JSONObject() } else checkNotNull(existing)
             change(data)
             val old=item.meta
-            item.meta=update(m,kind,data)
+            item.meta=update(m,kind,if(remove) null else data)
             if(live!=null && !(a as EditorActivity).saveStudyBook(nb)) {
                 item.meta=old
                 error("保存失败")
@@ -213,7 +422,7 @@ internal object Study {
             return true
         }
         fun complete(success:Boolean) {
-            if (!success) { a.notice("未能保存，请检查摘录是否已移动或删除"); return }
+            if (!success) { failed();a.notice("未能保存，请检查摘录是否已移动或删除"); return }
             saved?.let { data -> data.keys().forEach { card.data.put(it,data.get(it)) } }
             done()
         }
@@ -223,22 +432,28 @@ internal object Study {
         },::complete)
     }
 
+    internal fun excerptImage(file:File):Bitmap? {
+        if(!file.isFile) return null
+        val options=BitmapFactory.Options().apply { inJustDecodeBounds=true; inSampleSize=1 }
+        BitmapFactory.decodeFile(file.path,options)
+        if(options.outWidth<=0 || options.outHeight<=0) return null
+        options.inJustDecodeBounds=false
+        while(maxOf(options.outWidth,options.outHeight)/options.inSampleSize>2500)
+            options.inSampleSize*=2
+        return BitmapFactory.decodeFile(file.path,options)
+    }
+
     internal fun picture(card:Card,reveal:Boolean,questionOnly:Boolean=false, book:Notebook?=null):Bitmap? {
+        card.snapshot?.let { excerptImage(it) }?.let { return it }
         val nb=book ?: Repo.loadNotebook(card.book) ?:return null
         val source=nb.pages.find { it.id==card.page } ?:return null
         val idx=source.items.indexOfFirst { it.uid==card.item }
         val t=source.items.getOrNull(idx) ?: return null
         val members = card.data.optJSONArray("members")
-        // Render a standalone excerpt from the stored PNG. Including its destination
-        // page would bake in annotations or an unrelated PDF behind its margins.
         if (members==null && t is ImageItem && Knowledge.meta(t.meta).has("source")) {
-            val file = File(Repo.notebookDir(card.book),t.fileName)
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds=true }
-            BitmapFactory.decodeFile(file.path,options)
-            options.inJustDecodeBounds=false
-            while(maxOf(options.outWidth,options.outHeight)/options.inSampleSize.coerceAtLeast(1)>2500)
-                options.inSampleSize=options.inSampleSize.coerceAtLeast(1)*2
-            return BitmapFactory.decodeFile(file.path,options)
+            val image=excerptImage(File(Repo.notebookDir(card.book),t.fileName)) ?: return null
+            val crop=PhotoCrop.read(card.data) ?: return image
+            return try { crop.render(image) } finally { image.recycle() }
         }
         val page = if (members != null) {
             val ids = (0 until members.length()).mapTo(hashSetOf(card.item)) { members.optString(it) }
@@ -265,14 +480,14 @@ internal object Study {
             Exporter.renderCroppedRegion(page,rect,dir,pdf)
         } finally { pdf?.close() }
     }
-    internal fun solution(card:Card,book:Notebook?=null):Bitmap? {
+    internal fun solution(card:Card):Bitmap? {
         val id=card.workbook ?: return null
-        val nb=book?.takeIf { it.id==id } ?: Repo.loadNotebook(id) ?: return null
+        val nb=Repo.loadNotebook(id) ?: return null
         val sheet=nb.pages.firstOrNull { WrongBooks.key(it,id)==card.key } ?: return null
         return SolutionSheet.preview(sheet,Repo.notebookDir(id))
     }
 
-    private fun reviewWrong(a:Activity,cards:List<Card>,index:Int) {
+    private fun reviewWrong(a:Activity,shelf:Shelf,cards:List<Card>,index:Int) {
         val card=cards.getOrNull(index) ?: return
         lateinit var dlg:AlertDialog
         val box=LinearLayout(a).apply { orientation=LinearLayout.VERTICAL;setPadding(32,0,32,0) }
@@ -280,11 +495,13 @@ internal object Study {
         box.addView(TextView(a).apply { text=d.optString("question");textSize=18f })
         val image=ImageView(a).apply { adjustViewBounds=true;maxHeight=a.resources.displayMetrics.heightPixels/3 }
         box.addView(image)
-        box.addView(a.pill("打开错题本练习") { dlg.dismiss();practice(a,Kind.WRONG,card.book,card.page,card.item) })
+        val status=TextView(a).apply { text="正在载入题面…" }
+        box.addView(status)
+        box.addView(a.pill("打开错题本练习") { dlg.dismiss();WrongBooks.open(a,shelf,card.origin,card.key) })
         box.addView(a.pill("另存一次作答") {
             Practice.wrong(a, card.book, card.item, d.optString("question"),
                 listOf(d.optString("answer"), d.optString("reason")).filter { it.isNotBlank() }.joinToString("\n"),
-                { picture(card, true) }) {
+                { solution(card) ?: picture(card, true, questionOnly=true) }) {
                 picture(card, false, questionOnly = true)
             }
         })
@@ -294,18 +511,28 @@ internal object Study {
         box.addView(written)
         dlg=AlertDialog.Builder(a).setTitle("错题 "+(index+1)+" / "+cards.size)
             .setView(ScrollView(a).apply { addView(box) }).setNegativeButton("退出",null)
-            .setNeutralButton("回到笔记") { _,_->Knowledge.open(a,Knowledge.ref(card.book,card.page)) }
+            .setNeutralButton("查看原文",null)
             .setPositiveButton("查看答案",null).show()
+        dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            ReviewSource.show(a,card.captureSource ?: Knowledge.ref(card.book,card.page),"返回错题")
+        }
         var shown=false
         fun render(reveal:Boolean) {
+            val keepPrompt=reveal && card.snapshot!=null && image.drawable!=null
             App.bg {
-                val bmp=runCatching { picture(card,reveal) }.getOrNull()
+                val bmp=if(keepPrompt) null else runCatching { picture(card,reveal,questionOnly=true) }.getOrNull()
                 val explanation=if(reveal) runCatching { solution(card) }.getOrNull() else null
                 App.ui {
                     if(shown==reveal && dlg.isShowing) {
-                        image.setImageBitmap(bmp)
+                        if(!keepPrompt) image.setImageBitmap(bmp)
+                        status.visibility=if(image.drawable==null) android.view.View.VISIBLE else android.view.View.GONE
+                        status.text="题面图片缺失，请检查原摘录"
                         written.setImageBitmap(explanation)
-                    }
+                        written.setOnClickListener { if(explanation!=null) ExcerptPreview.zoom(a,explanation) }
+                        image.setOnClickListener {
+                            (image.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.let { ExcerptPreview.zoom(a,it) }
+                        }
+                    } else { bmp?.recycle(); explanation?.recycle() }
                 }
             }
         }
@@ -313,67 +540,32 @@ internal object Study {
         val next=dlg.getButton(AlertDialog.BUTTON_POSITIVE)
         next.setOnClickListener {
             if(!shown) {
-                shown=true;render(true)
+                shown=true
+                render(true)
                 next.text=if (index+1<cards.size) "下一题" else "完成"
                 answer.text=listOf(d.optString("answer"),d.optString("reason"),card.title).filter { it.isNotBlank() }.joinToString("\n")
             } else {
                 dlg.dismiss()
-                if (index+1<cards.size) reviewWrong(a,cards,index+1)
+                if (index+1<cards.size) reviewWrong(a,shelf,cards,index+1)
             }
         }
     }
-    private fun export(a:Activity,shelf:Shelf,answers:Boolean) {
-        val cards=shelf.cards
+    private fun export(a:Activity,cards:List<Card>,answers:Boolean) {
+        a.notice("正在导出 ${cards.size} 道错题…")
         App.bg {
             val result=runCatching {
                 val out=File.createTempFile("review_",".pdf",Exporter.exportDir(a))
-                val pdf=PdfDocument()
                 try {
-                    val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize=16f }
-                    var count=0
-                    var source: Notebook? = null
-                    var workbook: Notebook? = null
-                    for((idx,card) in cards.withIndex()) {
-                        var pg=pdf.startPage(PdfDocument.PageInfo.Builder(595,842,++count).create())
-                        var top=50f
-                        fun lines(s:String) {
-                            for(line in s.lineSequence()) {
-                                var start=0
-                                while(start<line.length) {
-                                    if(top>805f) {
-                                        pdf.finishPage(pg); pg=pdf.startPage(PdfDocument.PageInfo.Builder(595,842,++count).create());top=50f
-                                    }
-                                    val n=paint.breakText(line,start,line.length,true,515f,null).coerceAtLeast(1)
-                                    pg.canvas.drawText(line,start,start+n,40f,top,paint)
-                                    start+=n;top+=24
-                                }
-                            }
-                        }
-                        lines((idx+1).toString()+". "+card.data.optString("question"))
-                        if (source?.id != card.book) source = Repo.loadNotebook(card.book)
-                        fun draw(b:Bitmap) {
-                            val scale=minOf(510f/b.width,350f/b.height)
-                            if(top+b.height*scale>795) {
-                                pdf.finishPage(pg);pg=pdf.startPage(PdfDocument.PageInfo.Builder(595,842,++count).create());top=50f
-                            }
-                            pg.canvas.drawBitmap(b,null,RectF(40f,top,40+b.width*scale,top+b.height*scale),paint)
-                            top+=b.height*scale+35f;b.recycle()
-                        }
-                        picture(card,answers,book=source)?.let(::draw)
-                        if(answers) {
-                            lines(card.data.optString("answer")+"\n"+card.data.optString("reason"))
-                            if(workbook?.id!=card.workbook) workbook=card.workbook?.let(Repo::loadNotebook)
-                            solution(card,workbook)?.let(::draw)
-                        }
-                        pdf.finishPage(pg)
-                    }
-                    out.outputStream().use { pdf.writeTo(it) }
-                } finally { pdf.close() }
-                out
+                    WrongPdf.write(cards,answers,out)
+                    out
+                } catch(e:Throwable) {
+                    out.delete()
+                    throw e
+                }
             }
             App.ui {
-                if(!a.isDestroyed) result.fold({ Exporter.shareFile(a,it,"application/pdf") },
-                    { Toast.makeText(a,"导出失败",Toast.LENGTH_SHORT).show() })
+                if(!a.isDestroyed && !a.isFinishing) result.fold({ Exporter.shareFile(a,it,"application/pdf") },
+                    { a.notice(it.message ?: "导出失败，请重试") })
             }
         }
     }

@@ -12,13 +12,27 @@ import kotlin.math.sqrt
 
 fun newId(): String = UUID.randomUUID().toString().replace("-", "").substring(0, 16)
 
-enum class StrokeKind {
-    PEN, PENCIL, HIGHLIGHTER, BALLPOINT;
-    val pressureSensitive get() = this == PEN || this == PENCIL
+enum class StrokeKind(val label: String, val minWidth: Float = .5f, val maxWidth: Float = 10f) {
+    PEN("钢笔"), PENCIL("铅笔"), HIGHLIGHTER("荧光笔", 6f, 38f), BALLPOINT("圆珠笔"),
+    BRUSH("毛笔", maxWidth = 24f), CHISEL("斜头笔", maxWidth = 20f), DASHED("虚线笔");
+
+    val pressureSensitive get() = this == PEN || this == PENCIL || this == BRUSH
+
+    val defaultWidths get() = when (this) {
+        PEN, PENCIL -> floatArrayOf(.8f, 1.5f, 2.4f, 4f, 6.5f)
+        HIGHLIGHTER -> floatArrayOf(8f, 13f, 19f, 27f, 36f)
+        BALLPOINT -> floatArrayOf(.55f, .9f, 1.4f, 2f, 3f)
+        BRUSH -> floatArrayOf(1.5f, 3f, 5.5f, 9f, 16f)
+        CHISEL -> floatArrayOf(1.2f, 2.5f, 4.5f, 7f, 12f)
+        DASHED -> floatArrayOf(.7f, 1f, 1.5f, 2.5f, 4f)
+    }
 }
 
 enum class Template(val label: String) {
-    BLANK("空白"), LINED("横线"), GRID("方格"), DOTTED("点阵"), CORNELL("康奈尔"), MUSIC("五线谱");
+    BLANK("空白"), LINED("横线"), GRID("方格"), DOTTED("点阵"), CORNELL("康奈尔"), MUSIC("五线谱"),
+    TIAN("田字格"), MI("米字格"), ENGLISH("英语四线格");
+
+    val repeatable get() = this != CORNELL && this != MUSIC
 }
 
 enum class LayoutMode(val label: String) {
@@ -27,11 +41,7 @@ enum class LayoutMode(val label: String) {
     HORIZONTAL_DOUBLE("横向双页");
 }
 
-/** Immutable page item. Editing an item creates a new instance (simplifies undo). */
 sealed class PageItem {
-    // The ID survives edits, but a paste gets a new identity.
-    // Loading, moving or recolouring immediately supplies the original ID.
-    // Only generate a fresh one for new items, once across editor/save threads.
     @Volatile private var identity: String? = null
     var uid: String
         get() = identity ?: synchronized(this) { identity ?: newId().also { identity = it } }
@@ -47,14 +57,9 @@ class Stroke(
     val kind: StrokeKind,
     val color: Int,
     val width: Float,
-    /** x, y, pressure triples */
     val points: FloatArray,
 ) : PageItem() {
     val count: Int get() = points.size / 3
-    // A round, stroked centerline handles constant-width turns and reversals
-    // without crossing the two sides of an outline.
-    // Like the point array, the nib belongs to the stroke. Changing pen
-    // preferences cannot restyle existing ink, copies or exports.
     @Volatile private var savedTip: StrokeTip? = null
     val tip: StrokeTip get() = if (meta.isEmpty() || !kind.pressureSensitive) StrokeTip.AUTO
         else savedTip ?: StrokeTip.read(meta).also { savedTip = it }
@@ -64,15 +69,11 @@ class Stroke(
         get() = uniform ?: (!kind.pressureSensitive ||
             (!tip.tapered && (1 until count).all { points[it * 3 + 2] == points[2] })).also { uniform = it }
 
-    // A pressure outline can depend on zoom. Publish its key and path as a
-    // single value so a second pane never observes a mismatched pair.
     internal class CachedPath(val minimumWidth: Float, val path: Path, val naturalMinimum: Float)
     @Volatile
     @Transient
     internal var cachedPath: CachedPath? = null
 
-    // A stroke's points never change. Publish the completed bounds to readers
-    // without allocating a lazy delegate and a lambda for each stroke.
     @Volatile private var box: RectF? = null
     override val bounds: RectF get() = box ?: measureBounds().also { box = it }
 
@@ -99,6 +100,8 @@ class Stroke(
         return Stroke(kind, color, width * matrixScale(m), out).inherit(this)
     }
 
+    fun withWidth(pt: Float) = Stroke(kind, color, pt, points).inherit(this)
+
     fun withColor(c: Int) = Stroke(kind, c, width, points).inherit(this).also {
         it.cachedPath = cachedPath
         it.uniform = uniform
@@ -121,6 +124,11 @@ class TextItem(
     val fontSize: Float,
     val color: Int,
 ) : PageItem() {
+    companion object {
+        const val MIN_SIZE = 6
+        const val MAX_SIZE = 120
+    }
+
     @Volatile
     @Transient
     var measuredHeight: Float = fontSize * 1.4f * max(1, text.count { it == '\n' } + 1)
@@ -133,7 +141,8 @@ class TextItem(
     override fun transformed(m: Matrix): PageItem {
         val p = floatArrayOf(x, y); m.mapPoints(p)
         val s = matrixScale(m)
-        val out = TextItem(text, p[0], p[1], (boxWidth * s).coerceAtLeast(32f), (fontSize * s).coerceIn(6f, 120f), color)
+        val out = TextItem(text, p[0], p[1], (boxWidth * s).coerceAtLeast(32f),
+            (fontSize * s).coerceIn(MIN_SIZE.toFloat(), MAX_SIZE.toFloat()), color)
         if (abs(s - 1f) < 0.001f) out.measuredHeight = measuredHeight
         else out.measuredHeight = (measuredHeight * s).coerceAtLeast(fontSize * s)
         return out.inherit(this)
@@ -150,7 +159,6 @@ class TextItem(
     }
 }
 
-/** Memorization occlusion tape (GoodNotes 6 / StarNote style). Tap to peek/hide. */
 class TapeItem(
     val x1: Float,
     val y1: Float,
@@ -194,7 +202,6 @@ class Page(
     var template: Template = Template.LINED,
     var width: Float = A4_W,
     var height: Float = A4_H,
-    /** Index of the page in the notebook's background PDF, or -1. */
     var pdfIndex: Int = -1,
     var bgColor: Int = PAPER_WHITE,
     var items: ArrayList<PageItem> = ArrayList(),
@@ -207,6 +214,7 @@ class Page(
     var isInfinite: Boolean = false,
     var notes: String = "",
     var layerState: String = "",
+    var paperStyle: PaperStyle = PaperStyle.DEFAULT,
 ) {
     private var loadedLayers: String? = null
     private var hidden: Set<String> = emptySet()
@@ -239,7 +247,6 @@ class Page(
         refreshLayers()
         return if(hidden.isEmpty()) items else items.filterNot { it.layer in hidden }
     }
-    /** Incremented on any visual change; used to invalidate render caches. */
     @Transient
     var version: Int = 0
 
@@ -267,32 +274,29 @@ class Page(
             val item = replacements[i]
             val old = items.set(at,item)
             val index = spatialIndex ?: continue
-            // Bulk transforms in a dense cell can cost more than rebuilding
-            // once. Recolouring keeps every point and grid position intact.
             if ((positions.size > 64 && !(old is Stroke && item is Stroke && old.points === item.points)) ||
                 !index.replace(at,old,item)) spatialIndex = null
         }
     }
 
-    // A new stroke can extend the existing index. Undo, touch repair and edits
-    // within its indexed prefix invalidate it just like any other replacement.
-    internal fun touchStroke(index: Int) {
+    internal fun touchStroke(index: Int, previous: Stroke? = null) {
         version++
-        if (index < (spatialIndex?.size ?: 0)) spatialIndex = null
+        val spatial = spatialIndex ?: return
+        if (index >= spatial.size) return
+        if (previous == null || !spatial.updateLast(index, previous, items)) spatialIndex = null
     }
 
-    /** In painter order. May contain false positives, always test the exact bounds. */
     internal fun candidates(region: RectF, build: Boolean = true): List<PageItem> {
-        if (!isInfinite || items.size < 512) return items
-        val index = spatialIndex ?: if (build) PageIndex().also { spatialIndex = it } else return items
+        if (items.size < 512) return items
+        val index = spatialIndex ?: if (build) PageIndex(isInfinite).also { spatialIndex = it } else return items
         return index.query(items, region)
     }
 
-    fun blankCopy() = Page(newId(), template, contentWidth, contentHeight, -1, bgColor, isInfinite = isInfinite)
+    fun blankCopy() = Page(newId(), template, contentWidth, contentHeight, -1, bgColor, isInfinite = isInfinite, paperStyle = paperStyle)
 
     fun snapshotCopy(pageId: String = id, content: List<PageItem> = items) = Page(
         pageId, template, width, height, pdfIndex, bgColor, ArrayList(content),
-        marginLeft, marginTop, marginRight, marginBottom, bookmarked, bookmarkLabel, isInfinite, notes, layerState,
+        marginLeft, marginTop, marginRight, marginBottom, bookmarked, bookmarkLabel, isInfinite, notes, layerState, paperStyle,
     )
 
     companion object {
@@ -310,13 +314,20 @@ class Notebook(
     val id: String,
     var title: String,
     val pages: ArrayList<Page> = ArrayList(),
-    /** File name (inside notebook dir) of the background PDF, or null. */
     var pdfFile: String? = null,
     var lastPage: Int = 0,
     var layoutMode: LayoutMode = LayoutMode.VERTICAL,
 ) {
     val isInfiniteCanvas: Boolean get() = pages.firstOrNull()?.isInfinite == true
 }
+
+internal fun wrongBookSource(id: String, pages: List<Page>): String? =
+    pages.firstNotNullOfOrNull { page ->
+        if (!page.layerState.contains("wrongSource")) null
+        else runCatching { org.json.JSONObject(page.layerState) }.getOrNull()
+            ?.takeIf { it.optString("wrongOwner") == id }
+            ?.optString("wrongSource")?.takeIf { it.isNotBlank() }
+    }
 
 enum class EntryType { FOLDER, NOTEBOOK, MARKDOWN, XMIND }
 
@@ -332,4 +343,6 @@ class LibEntry(
     var deletedAt: Long = 0L,
 ) {
     val isTrashed: Boolean get() = deletedAt > 0L
+    @Volatile internal var wrongBook: Boolean? = false
+    internal val onShelf: Boolean get() = !isTrashed && wrongBook == false
 }

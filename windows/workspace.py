@@ -1,4 +1,3 @@
-"""Windows workspace layout. Storage, document edits and pairing stay in the window controller."""
 from functools import lru_cache
 
 from PyQt5.QtCore import Qt, QSize, QSettings
@@ -6,14 +5,13 @@ from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QDialog, QGridLayout, QHBoxLayout, QToolButton, QLabel, QLineEdit, QListWidget, QPlainTextEdit,
-    QPushButton, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTextBrowser,
+    QPushButton, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTextBrowser, QMenu, QShortcut,
     QTreeWidget, QVBoxLayout, QWidget,
 )
 
 from canvas import Sheet
 
 
-# Shared order with the tablet. A theme belongs to this installation, never to a page.
 PALETTES = {
     "墨青": "106D66 085751 F4F7F7 F8FAFA FFFFFF E2E9E9 21363A 5E7376 E0F2EE",
     "雾蓝": "265EB0 1E4689 E4ECF7 EFF5FD F6F9FF D4DFEF 1F354F 506584 D7E7FF",
@@ -61,6 +59,8 @@ QPushButton#tool:pressed {background:@line}
 QPushButton:checked, QPushButton#tool:checked {background:@selected; color:@deep; font-weight:600}
 QPushButton:disabled {color:#8b999b}
 QPushButton#symbol {padding:7px; min-width:20px}
+QPushButton#zoom {background:@sidebar; color:@deep; font-size:12px; padding:6px 15px 6px 5px; border-radius:9px}
+QPushButton#zoom:hover, QPushButton#zoom:pressed {background:@selected}
 QDialog QPushButton {background:@sidebar; padding:7px 14px}
 QDialog QPushButton:default {background:@brand; color:white}
 QListWidget {background:transparent; border:0; outline:0}
@@ -382,8 +382,21 @@ def mount(win):
 
     win.sheet.mode_changed.connect(update_tools)
     win.sheet.scene().selectionChanged.connect(update_tools)
+    win.zoom = QPushButton("100%")
+    win.zoom.setObjectName("zoom")
+    win.zoom.setFixedWidth(80)
+    win.zoom.setCursor(Qt.PointingHandCursor)
+    win.zoom.setToolTip("缩放 · Ctrl + 滚轮调整，Ctrl + 0 恢复 100%")
+    menu = QMenu(win.zoom)
+    menu.addAction("适合窗口", lambda: win.sheet.set_zoom("fit"))
+    menu.addSeparator()
+    for percent in (50, 75, 100, 125, 150, 200, 300):
+        menu.addAction(f"{percent}%", lambda checked=False, p=percent: win.sheet.set_zoom(p / 100))
+    win.zoom.setMenu(menu)
+    win.sheet.zoom_changed.connect(lambda p: win.zoom.setText(f"{p:.0f}%" if p >= 1 else f"{p:.1f}%"))
+    QShortcut("Ctrl+0", win.sheet, activated=lambda: win.sheet.set_zoom(1))
     win.nav = row(*win.mode_buttons.values(), rule(True), button("图片", win.image, "image", "tool"),
-                  None, win.fs, win.ink_button, margin=12, height=50, spacing=3)
+                  None, win.fs, win.ink_button, win.zoom, margin=12, height=50, spacing=3)
     update_tools()
     win.mapbar = row(button("添加子节点", win.addnode, "add"), button("展开全部", win.tree.expandAll),
                      button("折叠全部", win.tree.collapseAll), None, margin=12, height=50)

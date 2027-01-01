@@ -116,7 +116,6 @@ class Checks(unittest.TestCase):
         self.assertEqual(remote, self.db.data)
         self.assertEqual(remote["d/i/p/t"]["text"], "再编辑")
         self.assertTrue(self.db.history())
-        # A fresh Android install has no previous generation to delete.
         remote.clear()
         auth = json.loads(peer.qr())
         auth["device"] = "replacement"
@@ -218,6 +217,108 @@ class Checks(unittest.TestCase):
         self.assertTrue(all(not obj.path().isEmpty() for obj, _ in sheet.objs.values()))
         w.close()
 
+    def test_pan_over_stroke_scrolls_instead_of_editing(self):
+        w = Window(self.db)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.add("平移", "NOTEBOOK")
+        w.show()
+        app.processEvents()
+        sheet = w.sheet
+        sheet.scale(3, 3)
+        sheet.centerOn(180, 250)
+        sheet.change("pen")
+        sheet.begin_ink(QPointF(100, 250))
+        sheet.finish_ink(QPointF(260, 250))
+        self.assertTrue(w.save())
+        obj = next(iter(sheet.objs.values()))[0]
+        sheet.change("pan")
+        start = sheet.mapFromScene(QPointF(180, 250))
+        self.assertIs(sheet.itemAt(start), obj)
+        end = QPointF(start) + QPointF(35, 52)
+        for kind, pos in ((QEvent.MouseButtonPress, QPointF(start)), (QEvent.MouseMove, end),
+                          (QEvent.MouseButtonRelease, end)):
+            button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+            buttons = Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+            QApplication.sendEvent(sheet.viewport(), QMouseEvent(kind, pos, button, buttons, Qt.NoModifier))
+        self.assertEqual(sheet.mapFromScene(QPointF(180, 250)), end.toPoint())
+        self.assertEqual(obj.pos(), QPointF())
+        self.assertFalse(w.pending)
+        sheet.change("select")
+        self.assertTrue(sheet.isInteractive())
+        w.close()
+
+    def test_dense_tiles_follow_ink_pan_layer_visibility_and_remote_changes(self):
+        from canvas import Sheet
+        from types import SimpleNamespace
+        page_key = "d/p/p"
+        layers = json.dumps({"layers": {"private": {"hidden": True}}})
+        data = {page_key: dict(page(0), infinite=True, layers=layers)}
+        for i in range(800):
+            x, y = i % 40 * 16 - 320, i // 40 * 16 - 160
+            raw = struct.pack(">6f", x, y, 1, x + 12, y, 1)
+            data[f"d/i/p/{i}"] = dict(t="ink", order=i, kind=3, color=-16777216, width=2,
+                                       pts=base64.b64encode(raw).decode())
+        obj = data["d/i/p/420"]
+        obj["layer"] = "private"
+        owner = SimpleNamespace(palette_name="墨青", data=data, dirty=lambda: None)
+        sheet = Sheet(owner)
+        sheet.setAttribute(Qt.WA_DontShowOnScreen)
+        sheet.resize(640, 420)
+        sheet.show()
+        sheet.open("d", "p", data[page_key], data)
+        sheet.resetTransform()
+        app.processEvents()
+        sheet.centerOn(0, 0)
+        sheet.change("hl")
+        app.processEvents()
+
+        def capture():
+            return sheet.viewport().grab().toImage()
+
+        def pixel(x, y):
+            pt = sheet.mapFromScene(QPointF(x, y))
+            bitmap = capture()
+            return bitmap.pixelColor(pt * bitmap.devicePixelRatioF())
+
+        self.assertEqual(pixel(6, 0), QColor(Qt.white))
+        self.assertEqual(pixel(6, 16), QColor(Qt.black))
+        self.assertTrue(sheet.cache.tiles)
+        sheet.begin_ink(QPointF(-290, -70))
+        sheet.extend_ink(QPointF(290, -70))
+        preview = capture()
+        sheet.finish_ink()
+        app.processEvents()
+        ink = capture()
+        self.assertEqual(preview, ink)
+        sheet.change("select")
+        self.assertFalse(sheet.cache.tiles)
+        self.assertEqual(capture(), ink)
+        sheet.change("pan")
+        sheet.cache.limit = 24
+        for i in range(9):
+            sheet.centerOn(-i * 292, i * 332)
+            app.processEvents()
+            self.assertLessEqual(len(sheet.cache.tiles), sheet.cache.limit)
+        sheet.centerOn(0, 0)
+        self.assertEqual(capture(), ink)
+        obj["layer"] = "base"
+        del data["d/i/p/460"]
+        self.assertTrue(sheet.patch_items(data, page_key))
+        self.assertFalse(sheet.cache.tiles)
+        app.processEvents()
+        self.assertEqual(pixel(6, 0), QColor(Qt.black))
+        self.assertEqual(pixel(6, 16), QColor(Qt.white))
+        owner.palette_name = "米白"
+        sheet.update_paper_color()
+        self.assertEqual(pixel(6, 16), QColor("#fbf8f0"))
+        sheet.scale(1.25, 1.25)
+        sheet.centerOn(0, 0)
+        scaled = capture()
+        self.assertEqual(sheet.cache.scale, 1.25 * sheet.viewport().devicePixelRatioF())
+        sheet.change("select")
+        self.assertEqual(capture(), scaled)
+        sheet.close()
+
     def test_stylus_and_mouse_do_not_mix_on_screen(self):
         w = Window(self.db)
         w.setAttribute(Qt.WA_DontShowOnScreen)
@@ -240,8 +341,6 @@ class Checks(unittest.TestCase):
         tablet(QEvent.TabletPress, 0.0)
         self.assertTrue(sheet.drawing.tablet)
         tablet(QEvent.TabletMove, 8.25)
-        # A mouse-synthesized move and a save during a stroke must not
-        # displace the actual pen or terminate the pending gesture.
         sheet.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, origin + QPointF(90, 12),
                                          Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
         self.assertFalse(w.save())
@@ -523,6 +622,13 @@ class Checks(unittest.TestCase):
         self.assertTrue(w.fs.isVisible())
         app.processEvents()
         self.assertLessEqual(w.ink_button.geometry().right(), w.nav.width())
+        self.assertLessEqual(w.zoom.geometry().right(), w.nav.width())
+        self.assertEqual(w.zoom.text(), "115%")
+        w.zoom.menu().actions()[0].trigger()
+        self.assertLessEqual(w.sheet.paper.height() * w.sheet.transform().m11(), w.sheet.viewport().height())
+        next(a for a in w.zoom.menu().actions() if a.text() == "125%").trigger()
+        self.assertAlmostEqual(w.sheet.transform().m11(), 1.25)
+        self.assertEqual(w.zoom.text(), "125%")
         obj = w.sheet.add_text(QPointF(20, 46), "编辑")
         self.assertTrue(w.mode_buttons["select"].isChecked())
         self.assertTrue(w.fs.isVisible())

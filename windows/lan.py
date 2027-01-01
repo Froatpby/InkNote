@@ -1,4 +1,3 @@
-"""Local TLS transport, paired by scanning the PC's temporary QR code."""
 
 import datetime, hmac, ipaddress, json, secrets, socket, ssl, struct, threading, time
 from cryptography import x509
@@ -158,7 +157,6 @@ class Peer:
         c.settimeout(100)
         device = hello.get("device", "legacy")
         previous = db.info("client") == device
-        # A fresh server instance invalidates revisions from a previous process.
         if previous and hello.get("since") == f"{self.session}-{db.version}":
             send(c, dict(ready=True, unchanged=True))
             return
@@ -182,7 +180,6 @@ class Peer:
         pc, rev = db.snapshot()
         prior = db.info("base") if previous else {}
         if not remote and prior:
-            # A cleared or damaged tablet must not wipe the surviving PC library.
             prior = {}
         result, conflicts = merge(prior, pc, remote)
         changes = [k for k in result if result[k] != remote.get(k)]

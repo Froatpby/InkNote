@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Path
 import android.graphics.RectF
 import com.inknote.app.model.Page
+import com.inknote.app.model.PaperStyle
 import com.inknote.app.model.TextItem
 import com.inknote.app.model.Template
 import com.inknote.app.data.Exporter
@@ -59,8 +60,6 @@ class StrokeRenderingTest {
         val full = Exporter.renderPageBitmap(p,null,null,1785)
         val crop = Exporter.renderCroppedRegion(p,RectF(47f,81f,247f,281f),null,null)!!
         val expected = Bitmap.createBitmap(full,141,243,600,600)
-        // Clipping through a round dot changes Skia's coverage on the edge
-        // pixel. Require exact interior pixels and bounded edge differences.
         val colors = IntArray(600*600)
         val target = IntArray(colors.size)
         crop.getPixels(colors,0,600,0,0,600,600)
@@ -159,19 +158,46 @@ class StrokeRenderingTest {
                 }
                 fail("Missing image callback $n")
             }
-            assertNull(ImageCache.getOrRequest(file,200f,ready))
-            assertNull(ImageCache.getOrRequest(file,200f,ready))
+            assertNull(ImageCache.getOrRequest(file,48f,ready))
+            assertNull(ImageCache.getOrRequest(file,48f,ready))
             waitFor(1)
+            val tiny = ImageCache.getOrRequest(file,48f,ready)!!
+            assertEquals(100,tiny.width)
+            assertSame(tiny,ImageCache.getOrRequest(file,200f,ready))
+            waitFor(2)
             val low = ImageCache.getOrRequest(file,200f,ready)!!
             assertEquals(400,low.width)
             assertSame(low,ImageCache.getOrRequest(file,1200f,ready))
-            waitFor(2)
+            waitFor(3)
             val full = ImageCache.get(file)!!
             assertEquals(1600,full.width)
+            assertSame(full,ImageCache.getOrRequest(file,100f,ready))
             assertEquals(Color.RED,full.getPixel(600,250))
         } finally {
             ImageCache.clear()
             file.delete()
+        }
+    }
+
+    @Test fun practicePaperRepeatsAcrossNegativeCanvasCoordinates() {
+        for (template in listOf(Template.MI, Template.TIAN, Template.ENGLISH)) {
+            val page = Page(template = template, isInfinite = true, paperStyle = PaperStyle(125, Color.RED, 80))
+            val step = if (template == Template.ENGLISH) 80 else 65
+            fun render(x: Int): Bitmap {
+                val result = Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(result)
+                canvas.translate(-x.toFloat(), -x.toFloat())
+                PageRenderer.drawInfiniteBackground(canvas, page, RectF(x.toFloat(), x.toFloat(), x + 120f, x + 120f))
+                return result
+            }
+            val first = render(-step)
+            val second = render(0)
+            val pixels = IntArray(120 * 120)
+            first.getPixels(pixels, 0, 120, 0, 0, 120, 120)
+            assertTrue(pixels.any { Color.red(it) > Color.green(it) })
+            assertTrue(template.name, first.sameAs(second))
+            first.recycle()
+            second.recycle()
         }
     }
 
@@ -184,6 +210,25 @@ class StrokeRenderingTest {
         }
         bmp.recycle()
     }
+    @Test fun denseOverviewQueriesKeepOverlappingItemsInPaintOrderAfterEdits() {
+        val page = Page(isInfinite = true)
+        fun mark(x: Float) = Stroke(StrokeKind.PEN,Color.BLACK,4f,floatArrayOf(x,10f,.5f,x+20f,10f,.5f))
+        repeat(5000) { i ->
+            page.items.add(mark(if (i%6 == 0) (i%11-5)*128f else 4500f + i))
+        }
+        val region = RectF(-800f,0f,800f,30f)
+        fun checkView() {
+            val hits = page.candidates(region)
+            assertTrue(hits.size in 800..900)
+            assertEquals(page.items.filter { RectF.intersects(it.bounds,region) },hits)
+        }
+        checkView()
+        page.replaceAt(intArrayOf(0,1,100,120),listOf(mark(5000f),mark(-420f),mark(20f),mark(700f)))
+        checkView()
+        region.offset(100f,0f)
+        checkView()
+    }
+
     @Test fun indexedRenderingMatchesFullScanAcrossNegativeCellsEditsAndLayers() {
         val page = Page(isInfinite = true, template = Template.BLANK)
         page.layerState = """{"layers":{"private":{"hidden":true}}}"""
@@ -235,8 +280,6 @@ class StrokeRenderingTest {
         page.items.add(Stroke(StrokeKind.PEN,Color.BLUE,5f,floatArrayOf(0f,100f,1f,300f,260f,1f)))
         val clip = Exporter.renderCroppedRegion(page, RectF(40f,84f,220f,210f),null,null)!!
         assertNull(offscreen.cachedLayout)
-        // Match the original crop's clip and transform. A diagonal line
-        // rasterized into a wider bitmap has different edge antialiasing.
         val expected = Bitmap.createBitmap(540,378,Bitmap.Config.ARGB_8888)
         Canvas(expected).apply {
             drawColor(page.bgColor)
@@ -320,8 +363,6 @@ class StrokeRenderingTest {
     }
 
     @Test fun pdfPreviewStaysAvailableUntilItsNewSizeIsReady() {
-        // Android's PdfRenderer is a stub in the JVM. Use real bitmaps and
-        // the production worker, cancellation, cache and UI delivery paths.
         val pdf = PdfPages(object : PdfSource {
             override val pageCount = 1
             override fun render(index: Int, widthPx: Int, tile: PdfTile?) =
@@ -332,7 +373,7 @@ class StrokeRenderingTest {
             var received = 0
             fun load(old: PdfPages.Preview?) = pdf.preview(0, old) { received++ }.also { pdf.finishFrame() }
             fun drain() {
-                pdf.renderSoftware(0, 100)!!.recycle() // queue behind the preview on the same worker
+                pdf.renderSoftware(0, 100)!!.recycle()
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             }
             pdf.targetWidth = 420
@@ -349,7 +390,7 @@ class StrokeRenderingTest {
             assertNull(pdf.preview(1, resized) { fail() })
             pdf.targetWidth = 600
             assertSame(resized, load(resized))
-            pdf.finishFrame() // no pages visible during this frame
+            pdf.finishFrame()
             drain()
             assertEquals(2, received)
         } finally {
@@ -417,7 +458,6 @@ class StrokeRenderingTest {
             }
             for (n in listOf(1, 2, 65, 66, 70, 71, 134, 200, 300)) {
                 val stroke = Stroke(kind, 0x82224381.toInt(), 10f, pts.copyOf(n * 3))
-                // A predicted tip is transient, even when the prefix is sealed on this frame.
                 if (n > 2) live.update(kind, pts, n, n + 3, stroke.width, stroke.constantWidth, path)
                 live.update(kind, pts, n, n, stroke.width, stroke.constantWidth, path)
                 preview.eraseColor(Color.WHITE)

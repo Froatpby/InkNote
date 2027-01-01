@@ -5,8 +5,6 @@ import com.inknote.app.model.*
 import java.io.File
 import java.nio.file.Files
 
-/** Notebooks are replaced by rename. A hard link therefore pins the old file intact.
- * Attachments have immutable, unique names and stay in the same notebook directory. */
 internal object Versions {
     private fun folder(id: String) = File(Repo.notebookDir(id), ".versions")
     private val prefs get() = App.instance.getSharedPreferences("version-settings", 0)

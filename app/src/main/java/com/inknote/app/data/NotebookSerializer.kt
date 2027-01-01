@@ -3,23 +3,38 @@ package com.inknote.app.data
 import android.graphics.RectF
 import com.inknote.app.model.*
 import java.io.*
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 object NotebookSerializer {
-    private const val MAGIC = 0x494E4B4E // "INKN"
+    private const val MAGIC = 0x494E4B4E
     private const val VERSION = 5
     private const val MAX_READ_VERSION = 5
     private val baseLayer = "base".toByteArray(Charsets.UTF_8)
 
-    // One bounded conversion buffer per read or save, shared by all strokes.
-    // The on-disk representation remains big-endian IEEE 754 triples.
+    private fun pageMetadata(page: Page): String {
+        if (page.paperStyle == PaperStyle.DEFAULT) return page.layerState
+        val state = page.layerState
+        val json = runCatching { JSONObject(state) }.getOrNull()
+        val paper = page.paperStyle.encode()
+        if (json == null || state == "{}") paper.put("raw", state)
+        return (json ?: JSONObject()).put("_paperStyle", paper).toString()
+    }
+
+    private fun Page.readMetadata(state: String) {
+        layerState = state
+        if (!state.contains("\"_paperStyle\"")) return
+        val json = runCatching { JSONObject(state) }.getOrNull() ?: return
+        val paper = json.remove("_paperStyle") as? JSONObject ?: return
+        paperStyle = PaperStyle.decode(paper)
+        layerState = if (json.length() == 0) paper.optString("raw", "") else json.toString()
+    }
+
     private class PointBuffer {
         private val bytes = ByteArray(16 * 1024)
         private val floats = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).asFloatBuffer()
 
-        // IDs, layers and points are read sequentially. Their temporary
-        // storage can be shared even for a notebook with hundreds of pages.
         fun field(input: DataInputStream) = readStr(input,bytes)
 
         fun write(out: DataOutputStream, points: FloatArray) {
@@ -47,8 +62,6 @@ object NotebookSerializer {
         }
 
         fun discard(input: DataInputStream, count: Int) {
-            // readFully detects a truncated final stroke even on streams that
-            // allow skipping beyond EOF. Do not allocate or convert its points.
             var left = count * 4
             while (left > 0) {
                 val n = minOf(bytes.size, left)
@@ -59,9 +72,14 @@ object NotebookSerializer {
     }
 
     fun write(nb: Notebook): ByteArray {
-        val buffer = PointBuffer()
         val bos = ByteArrayOutputStream(64 * 1024)
-        val out = DataOutputStream(BufferedOutputStream(bos, 64 * 1024))
+        write(nb, bos)
+        return bos.toByteArray()
+    }
+
+    internal fun write(nb: Notebook, output: OutputStream) {
+        val buffer = PointBuffer()
+        val out = DataOutputStream(BufferedOutputStream(output, 64 * 1024))
         out.writeInt(MAGIC)
         out.writeInt(VERSION)
         writeStr(out, nb.title)
@@ -76,27 +94,25 @@ object NotebookSerializer {
             out.writeFloat(p.height)
             out.writeInt(p.pdfIndex)
             out.writeInt(p.bgColor)
-            // v2 fields
             out.writeFloat(p.marginLeft)
             out.writeFloat(p.marginTop)
             out.writeFloat(p.marginRight)
             out.writeFloat(p.marginBottom)
             out.writeBoolean(p.bookmarked)
             writeStr(out, p.bookmarkLabel)
-            // v3 fields
             out.writeBoolean(p.isInfinite)
             writeStr(out, p.notes)
-            writeStr(out, p.layerState)
+            writeStr(out, pageMetadata(p))
 
             out.writeInt(p.items.size)
             for (it in p.items) {
                 writeStr(out, it.uid)
-                writeStr(out, it.meta)
+                writeStr(out, StrokeStyleCodec.metadata(it))
                 writeStr(out, it.layer)
                 when (it) {
                     is Stroke -> {
                         out.writeByte(1)
-                        out.writeByte(it.kind.ordinal)
+                        out.writeByte(StrokeStyleCodec.legacyId(it.kind))
                         out.writeInt(it.color)
                         out.writeFloat(it.width)
                         out.writeInt(it.points.size)
@@ -127,20 +143,26 @@ object NotebookSerializer {
             }
         }
         out.flush()
-        return bos.toByteArray()
     }
 
     fun read(id: String, input: InputStream): Notebook = decode(id, input, false)
 
-    // This partial view cannot be passed to the notebook save API.
-    internal class Index(val id: String, val pdfFile: String?, val pages: List<Page>)
+    internal fun readFirstPage(id: String, input: InputStream) = decode(id, input, false, firstOnly = true)
 
-    internal fun readIndex(id: String, input: InputStream): Index {
-        val book = decode(id, input, true)
-        return Index(id, book.pdfFile, book.pages)
+    internal class Index(val id: String, val pdfFile: String?, val pages: List<Page>, val lastPage: Int,
+                         private val skippedLayers: Map<String,Set<String>>) {
+        fun hasItems(page:Page,layer:String) =
+            skippedLayers[page.id]?.contains(layer)==true || page.items.any { it.layer==layer }
     }
 
-    private fun decode(id: String, input: InputStream, indexOnly: Boolean): Notebook {
+    internal fun readIndex(id: String, input: InputStream): Index {
+        val skippedLayers=mutableMapOf<String,MutableSet<String>>()
+        val book = decode(id, input, true, skippedLayers)
+        return Index(id, book.pdfFile, book.pages, book.lastPage, skippedLayers)
+    }
+
+    private fun decode(id: String, input: InputStream, indexOnly: Boolean,
+                       skippedLayers:MutableMap<String,MutableSet<String>>?=null, firstOnly: Boolean = false): Notebook {
         val inp = DataInputStream(BufferedInputStream(input, 64 * 1024))
         if (inp.readInt() != MAGIC) throw IOException("Bad notebook file")
         val ver = inp.readInt()
@@ -151,11 +173,11 @@ object NotebookSerializer {
         val layoutMode = if (ver >= 3) LayoutMode.entries.getOrElse(inp.readInt()) { LayoutMode.VERTICAL } else LayoutMode.VERTICAL
         val nPages = inp.readInt()
         if (nPages < 0 || nPages > 10000) throw IOException("Bad page count: $nPages")
-        val pages = ArrayList<Page>(nPages)
+        val limit = if (firstOnly) minOf(nPages, 1) else nPages
+        val pages = ArrayList<Page>(limit)
         val templates = Template.entries
-        val kinds = StrokeKind.entries
         val buffer = PointBuffer()
-        repeat(nPages) {
+        repeat(limit) {
             val pid = readStr(inp)
             val tpl = templates.getOrElse(inp.readInt()) { Template.BLANK }
             val w = inp.readFloat(); val h = inp.readFloat()
@@ -180,22 +202,24 @@ object NotebookSerializer {
             val items = ArrayList<PageItem>(if (indexOnly) minOf(n, 32) else n)
             repeat(n) { pos ->
                 val uid = if (ver >= 5) buffer.field(inp) else "legacy_$pos"
-                val meta = if (ver >= 5) buffer.field(inp) else ""
+                var meta = if (ver >= 5) buffer.field(inp) else ""
                 val layer=if(ver>=5) buffer.field(inp) else "base"
                 val oldCount = items.size
                 when (inp.readByte().toInt()) {
                     1 -> {
-                        val kind = kinds.getOrElse(inp.readByte().toInt()) { StrokeKind.PEN }
+                        val style = StrokeStyleCodec.decode(inp.readUnsignedByte(), meta)
+                        meta = style.meta
                         val color = inp.readInt()
                         val width = inp.readFloat()
                         val sz = inp.readInt()
                         if (sz < 0 || sz > 3_000_000) throw IOException("Bad stroke size: $sz")
                         if (indexOnly && (meta.isEmpty() || StrokeTip.onlyTip(meta))) {
+                            if (layer!="base" && sz>=3) skippedLayers?.getOrPut(pid) { hashSetOf() }?.add(layer)
                             buffer.discard(inp, sz)
                         } else {
                             val pts = buffer.read(inp, sz)
                             val validSz = (sz / 3) * 3
-                            if (validSz >= 3) items.add(Stroke(kind, color, width, if (validSz == sz) pts else pts.copyOf(validSz)))
+                            if (validSz >= 3) items.add(Stroke(style.kind, color, width, if (validSz == sz) pts else pts.copyOf(validSz)))
                         }
                     }
                     2 -> {
@@ -208,7 +232,7 @@ object NotebookSerializer {
                         val tx = inp.readFloat(); val ty = inp.readFloat()
                         val bw = inp.readFloat(); val fs = inp.readFloat()
                         val col = inp.readInt()
-                        if (ver == 4) readStr(inp) // legacy v4 fontId (removed)
+                        if (ver == 4) readStr(inp)
                         items.add(TextItem(t, tx, ty, bw, fs, col))
                     }
                     4 -> {
@@ -228,7 +252,7 @@ object NotebookSerializer {
                     items.last().layer = layer
                 }
             }
-            pages.add(Page(pid, tpl, w, h, pdfIdx, bg, items, ml, mt, mr, mb, bookmarked, bookmarkLabel, isInfinite, notes, layers))
+            pages.add(Page(pid, tpl, w, h, pdfIdx, bg, items, ml, mt, mr, mb, bookmarked, bookmarkLabel, isInfinite, notes).apply { readMetadata(layers) })
         }
         return Notebook(id, title, pages, pdf, last, layoutMode)
     }

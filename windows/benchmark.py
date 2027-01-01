@@ -1,11 +1,12 @@
-"""Run with QT_QPA_PLATFORM=offscreen. All events use a disposable library."""
 import base64
 import statistics
 import struct
 import tempfile
 import time
 
+from PyQt5.QtCore import QPointF, Qt
 from PyQt5.QtWidgets import QApplication
+from canvas import Sheet
 from main import Window, page
 from store import Store
 
@@ -19,8 +20,60 @@ def measure(label, operation):
     print(label, statistics.median(times[2:]), "ns/op")
 
 
+def dense_canvas(app):
+    class Owner:
+        palette_name = "墨青"
+        data = {}
+
+        def dirty(self):
+            pass
+
+    owner = Owner()
+    for i in range(10000):
+        x, y = i % 100 * 10, i // 100 * 8
+        raw = b"".join(struct.pack(">fff", x + j, y + (j * 3) % 7, 0.6) for j in range(16))
+        owner.data[f"d/i/p/{i}"] = dict(order=i, t="ink", pts=base64.b64encode(raw).decode(),
+                                          kind=3, width=1.5, color=-13940091)
+    sheet = Sheet(owner)
+    sheet.setAttribute(Qt.WA_DontShowOnScreen)
+    sheet.resize(900, 700)
+    sheet.show()
+    sheet.open("d", "p", dict(page(0), infinite=True), owner.data)
+    sheet.change("pan")
+    app.processEvents()
+
+    def pan(i):
+        step = 12 if i % 2 else -12
+        start = sheet.viewportTransform()
+        for _ in range(12):
+            sheet.horizontalScrollBar().setValue(sheet.horizontalScrollBar().value() + step)
+            sheet.verticalScrollBar().setValue(sheet.verticalScrollBar().value() + step)
+            app.processEvents()
+        end = sheet.viewportTransform()
+        assert end.dx() == start.dx() - 12 * step and end.dy() == start.dy() - 12 * step
+
+    def write(i):
+        y = 200 + i * 13
+        sheet.begin_ink(QPointF(160, y))
+        for j in range(128):
+            sheet.extend_ink(QPointF(161 + j, y + j % 9))
+            if j % 4 == 3:
+                app.processEvents()
+        sheet.finish_ink()
+        app.processEvents()
+
+    measure("pan-12-frames-dense-10k", pan)
+    sheet.change("pen")
+    app.processEvents()
+    measure("write-128-samples-dense-10k", write)
+    assert len(sheet.objs) == 10009
+    assert len(base64.b64decode(owner.data[next(reversed(sheet.objs))]["pts"])) == 129 * 12
+    sheet.close()
+
+
 def main():
     app = QApplication([])
+    dense_canvas(app)
     with tempfile.TemporaryDirectory() as directory:
         store = Store(directory)
         data = {"d/e": dict(id="d", name="Bench", type="NOTEBOOK", modified=1),

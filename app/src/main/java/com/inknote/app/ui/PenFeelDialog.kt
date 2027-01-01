@@ -15,13 +15,12 @@ import com.inknote.app.R
 import com.inknote.app.ink.InkCanvasView
 import com.inknote.app.ink.OverlayView
 import com.inknote.app.ink.PenFeel
-import com.inknote.app.ink.Tool
+import com.inknote.app.ink.tool
 import com.inknote.app.model.Notebook
 import com.inknote.app.model.Page
 import com.inknote.app.model.StrokeKind
 import com.inknote.app.model.Template
 
-/** Edit all four brushes in one draft. Back, outside tap and Cancel discard it. */
 @SuppressLint("ClickableViewAccessibility")
 internal class PenFeelDialog(
     private val host: AppearanceActivity,
@@ -29,8 +28,8 @@ internal class PenFeelDialog(
 ) : Dialog(host) {
     private val drafts = StrokeKind.entries.associateWith(PenFeel::load).toMutableMap()
     private val profile get() = drafts.getValue(kind)
-    private val kinds = listOf(StrokeKind.PEN, StrokeKind.PENCIL, StrokeKind.BALLPOINT, StrokeKind.HIGHLIGHTER)
-    private val labels = listOf("钢笔", "铅笔", "圆珠笔", "荧光笔")
+    private val kinds = listOf(StrokeKind.PEN, StrokeKind.PENCIL, StrokeKind.BALLPOINT, StrokeKind.HIGHLIGHTER,
+        StrokeKind.BRUSH, StrokeKind.CHISEL, StrokeKind.DASHED)
     private val brand = Palette.current[R.color.brand]
     private val bar = Palette.current[R.color.bar]
     private val tone = Palette.current[R.color.icon]
@@ -52,6 +51,7 @@ internal class PenFeelDialog(
         }
 
     private val root = group(true)
+    private val choices = group(true)
     private val form = group(true)
     private val scroll = ScrollView(context).apply {
         scrollBarStyle = View.SCROLLBARS_OUTSIDE_INSET
@@ -59,7 +59,8 @@ internal class PenFeelDialog(
     }
     private val curve = PenFeelPreview(context)
     private val example = PenFeelPreview(context, sample = true)
-    private val curveLabel = label("压感曲线", 14, tone, true)
+    private var chartRoom = false
+    private val chartTitle = group()
     private val widthLabel = label("", 12, dim)
     private val trial = InkCanvasView(context)
     private val pad = FrameLayout(context)
@@ -91,14 +92,10 @@ internal class PenFeelDialog(
             setTextColor(bar)
         }, Box(dp(70), dp(38)))
         root.addView(heading, Box(-1, dp(64)))
-        root.addView(context.settingChoices(labels, kinds.indexOf(kind)) { i ->
-            kind = kinds[i]
-            render()
-        })
+        root.addView(choices)
         root.addView(body, Box(-1, 0, 1f).apply { topMargin = dp(12) })
 
-        val chartTitle = group()
-        chartTitle.addView(curveLabel, Box(0, -1, 1f))
+        chartTitle.addView(label("压感曲线", 14, tone, true), Box(0, -1, 1f))
         chartTitle.addView(widthLabel)
         preview.addView(chartTitle, Box(-1, dp(32)))
         curve.background = UiKit.roundBg(Palette.current[R.color.desk], dp(12).toFloat())
@@ -177,11 +174,23 @@ internal class PenFeelDialog(
         window?.setLayout(width, height)
         val gutter = dp(if (wide) 24 else 14)
         root.setPadding(gutter, 0, gutter, gutter)
+        val narrow = width - 2 * gutter < dp(56 * kinds.size) * cfg.fontScale
+        choices.removeAllViews()
+        for (row in kinds.chunked(if (narrow) 4 else kinds.size)) {
+            val rowIndex = choices.childCount
+            val tabs = context.settingChoices(row.map { it.label }, row.indexOf(kind)) { index ->
+                for (i in 0 until choices.childCount) {
+                    if (i != rowIndex) (choices.getChildAt(i) as RadioGroup).clearCheck()
+                }
+                kind = row[index]
+                render()
+            }
+            choices.addView(tabs, Box(-1, -2).apply { if (choices.childCount > 0) topMargin = dp(4) })
+        }
         body.removeAllViews()
         body.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        val chart = wide && height >= dp(490)
-        curve.visibility = if (chart) View.VISIBLE else View.GONE
-        (curveLabel.parent as View).visibility = curve.visibility
+        chartRoom = wide && height >= dp(490)
+        updateChart(profile)
         if (wide) {
             body.addView(scroll, Box(0, -1, 1.1f).apply { marginEnd = dp(24) })
             body.addView(preview, Box(0, -1, 1f))
@@ -194,29 +203,33 @@ internal class PenFeelDialog(
     private fun update(value: PenFeel) {
         drafts[kind] = value
         trial.trialPen = value
-        curve.profile = value
-        curveLabel.text = if (kind.pressureSensitive && value.pressure) "压感曲线" else "笔画粗细"
         example.profile = value
-        widthLabel.text = when {
-            !kind.pressureSensitive -> "等宽"
-            !value.pressure -> "压感已关闭"
-            else -> "${value.light}% – ${value.heavy}%"
+        updateChart(value)
+    }
+
+    private fun updateChart(value: PenFeel) {
+        val visible = chartRoom && kind.pressureSensitive && value.pressure
+        curve.visibility = if (visible) View.VISIBLE else View.GONE
+        chartTitle.visibility = curve.visibility
+        if (visible) {
+            curve.profile = value
+            widthLabel.text = context.getString(R.string.ink_pen_range, value.light, value.heavy)
         }
     }
 
     private fun render() {
         val p = profile
-        trial.tool = when (kind) {
-            StrokeKind.PEN -> Tool.PEN
-            StrokeKind.PENCIL -> Tool.PENCIL
-            StrokeKind.BALLPOINT -> Tool.BALLPOINT
-            StrokeKind.HIGHLIGHTER -> Tool.HIGHLIGHTER
-        }
+        trial.tool = kind.tool
         update(p)
         form.removeAllViews()
         scroll.scrollTo(0, 0)
         val head = group()
-        head.addView(label(if (kind.pressureSensitive) "手写笔压感" else "等宽笔触", 15, brand, true),
+        val title = when (kind) {
+            StrokeKind.CHISEL -> "斜面笔尖"
+            StrokeKind.DASHED -> "虚线笔触"
+            else -> if (kind.pressureSensitive) "手写笔压感" else "等宽笔触"
+        }
+        head.addView(label(title, 15, brand, true),
             Box(0, -1, 1f))
         if (kind.pressureSensitive) {
             val toggle = SwitchCompat(context).apply {
@@ -252,8 +265,12 @@ internal class PenFeelDialog(
                 light.progress = profile.light
             }
         } else {
-            hint(if (kind.pressureSensitive) "手写笔用力大小不再改变线宽，仍可调整笔锋。"
-                else "这支笔保持等宽，手写笔和手指可以分别调节防抖。")
+            hint(when (kind) {
+                StrokeKind.CHISEL -> "粗细随行笔方向变化，与笔压无关。试着连写几个横竖折角。"
+                StrokeKind.DASHED -> "沿笔迹等距画出虚线。调粗笔画，线段和间隔会随之变长。"
+                else -> if (kind.pressureSensitive) "手写笔用力大小不再改变线宽，仍可调整笔锋。"
+                    else "线宽固定，手写笔和手指可以分别调节防抖。"
+            })
         }
         slider("手写笔防抖", p.penSmooth) { update(profile.copy(penSmooth = it)) }
         if (kind.pressureSensitive) {

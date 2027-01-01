@@ -83,10 +83,6 @@ class XMindSheet(
     )
 }
 
-/**
- * Pure-Kotlin parser and serializer for modern XMind (ZEN / 2020-2026 `content.json`)
- * and legacy XMind 8 (`content.xml`) `.xmind` ZIP archives.
- */
 object XMindParser {
 
     private val MANAGED_SHEET_KEYS = setOf("id", "class", "title", "rootTopic")
@@ -145,10 +141,6 @@ object XMindParser {
         return ParsedMap(sheets, sheets.indexOfFirst { it.id == activeId }.coerceAtLeast(0))
     }
 
-    /**
-     * Serializes [sheets] into a standard XMind ZEN / 2020+ `.xmind` ZIP archive.
-     * Preserves non-content resources (such as attachments/images) from [originalZipBytes] when provided.
-     */
     fun serialize(
         sheets: List<XMindSheet>,
         originalZipBytes: ByteArray? = null,
@@ -165,7 +157,6 @@ object XMindParser {
         var origMetadataBytes: ByteArray? = null
 
         ZipOutputStream(baos).use { zos ->
-            // 1. Preserve original non-content resources (images, attachments, thumbnails, etc.)
             if (originalZipBytes != null && originalZipBytes.size >= 4 &&
                 originalZipBytes[0] == 'P'.code.toByte() && originalZipBytes[1] == 'K'.code.toByte()
             ) {
@@ -189,24 +180,21 @@ object XMindParser {
                         }
                     }
                 } catch (_: Exception) {
-                    // Ignore malformed extra entries; core content.json will still be written cleanly.
                 }
             }
 
-            // 2. Write content.json
             zos.putNextEntry(ZipEntry("content.json"))
             zos.write(contentBytes)
             zos.closeEntry()
             manifestEntries.put("content.json", JSONObject())
 
-            // 3. Write metadata.json
             val metaObj = try {
                 origMetadataBytes?.let { JSONObject(String(it, Charsets.UTF_8)) } ?: JSONObject()
             } catch (_: Exception) {
                 JSONObject()
             }
             if (!metaObj.has("creator")) {
-                metaObj.put("creator", JSONObject().put("name", "InkNote").put("version", "1.0"))
+                metaObj.put("creator", JSONObject().put("name", "CasualNotes").put("version", com.inknote.app.BuildConfig.VERSION_NAME))
             }
             val activeId = activeSheetId?.takeIf { id -> effectiveSheets.any { it.id == id } }
                 ?: effectiveSheets.first().id
@@ -217,7 +205,6 @@ object XMindParser {
             zos.closeEntry()
             manifestEntries.put("metadata.json", JSONObject())
 
-            // 4. Write manifest.json
             val manifestObj = JSONObject().put("file-entries", manifestEntries)
             zos.putNextEntry(ZipEntry("manifest.json"))
             zos.write(manifestObj.toString().toByteArray(Charsets.UTF_8))
@@ -285,7 +272,6 @@ object XMindParser {
         return extra
     }
 
-    // ---------------------------------------------------------------- XMind ZEN / 2020+ JSON
 
     private fun parseZenJson(jsonStr: String): ArrayList<XMindSheet> {
         val trimmed = jsonStr.trim()
@@ -337,7 +323,6 @@ object XMindParser {
         return XMindNode(id, title, kids, labels, note, folded, extra.takeIf { it.length() > 0 }?.toString(), childGroup)
     }
 
-    // ---------------------------------------------------------------- XMind 8 Legacy XML
 
     private fun parseLegacyXml(bytes: ByteArray): ArrayList<XMindSheet> {
         val xp = Xml.newPullParser().apply {

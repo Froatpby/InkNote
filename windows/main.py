@@ -143,7 +143,6 @@ class Window(QMainWindow):
         self.pending = True
         if self.state.text() != "正在编辑":
             self.state.setText("正在编辑")
-        # Keep the first deadline even if a new stroke arrives before every timeout.
         self.timer.start(max(0, min(1100, int((self.save_due - now) * 1000))))
 
     def style_text(self, v):
@@ -172,8 +171,6 @@ class Window(QMainWindow):
         self.info.setText(notice)
         self.backup()
         if self.rev != self.db.version:
-            # The idle save will merge with the new revision. Do not interrupt a drag,
-            # a pen stroke, IME composition or an unfinished text edit.
             if self.pending:
                 return
             if (self.sheet.drawing is not None or QApplication.mouseButtons() or self.sheet.composing()
@@ -343,7 +340,6 @@ class Window(QMainWindow):
             self.dirty()
 
     def autosave(self):
-        # A merge may rebuild the scene. Wait until the current stroke is stored.
         if self.stack.currentIndex() == 1 and (
             self.sheet.drawing is not None or self.sheet.composing() or QApplication.mouseButtons()
         ):
@@ -387,8 +383,6 @@ class Window(QMainWindow):
                     reload = True
                 changed = self.db.commit(self.data, self.db.version)
                 if not reload:
-                    # Advance the merge base by the exact committed delta.
-                    # A concurrent revision below triggers a full reload.
                     for key in changed:
                         if key in self.data:
                             self.base[key] = copy.deepcopy(self.data[key])

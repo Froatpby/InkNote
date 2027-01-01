@@ -14,7 +14,6 @@ internal enum class NotebookMenu(val label: String) {
     FILE("文件"), INSERT("插入"), PAGE("页面"), READ("阅读"), STUDY("学习")
 }
 
-/** Document identity, commands and the always-reachable pen rack switch. */
 internal class NotebookHeader(
     ctx: Context,
     back: () -> Unit,
@@ -45,8 +44,8 @@ internal class NotebookHeader(
         UiKit.iconBtn(context,id,desc,42f,10f,click)
     private val menus = NotebookMenu.entries.map { group ->
         val icon = when(group) {
-            NotebookMenu.FILE -> R.drawable.ic_note_file
-            NotebookMenu.INSERT -> R.drawable.ic_note_insert
+            NotebookMenu.FILE -> R.drawable.ic_header_folder
+            NotebookMenu.INSERT -> R.drawable.ic_header_add
             NotebookMenu.PAGE -> R.drawable.ic_note_pages
             NotebookMenu.READ -> R.drawable.ic_note_read
             NotebookMenu.STUDY -> R.drawable.ic_note_study
@@ -54,7 +53,7 @@ internal class NotebookHeader(
         icon(icon,group.label) { menu(group,it) }
     }
     private val splitButton = icon(R.drawable.ic_note_split,"分屏",split)
-    private val paperPad = icon(R.drawable.ic_scratch,"草稿纸") { scratch() }
+    private val paperPad = icon(R.drawable.ic_header_pad,"草稿纸") { scratch() }
     private val type = icon(R.drawable.ic_note_type,"添加文字",textTool)
     val inputMode = icon(R.drawable.ic_note_stylus,"书写方式") { input() }
     private val crop = icon(R.drawable.ic_note_clip,"摘录") { excerpt() }
@@ -79,26 +78,30 @@ internal class NotebookHeader(
             }))
         }
     private val backButton=icon(R.drawable.ic_back,"返回书架") { back() }
-    private val newTab=icon(R.drawable.ic_note_tabs,"新建或打开标签页") { open() }
+    private val openNotebook=icon(R.drawable.ic_note_tabs,"打开或新建笔记") { open() }
     private val undoSmall=icon(R.drawable.ic_undo,"撤销") { undo() }
     private val redoSmall=icon(R.drawable.ic_redo,"重做") { redo() }
     private val rack=icon(R.drawable.ic_note_rack,"收起笔栏") { fold() }
-    private var splitVisible=false
     private var folded=false
     private var dock = 0
     private var stacked=false
     private var gutter=0
+    private val historyLine = UiKit.dividerV(ctx,22f)
 
     init {
         setBackgroundColor(UiKit.color(ctx,R.color.bar))
-        listOf(backButton,title,newTab,status).forEach(identity::addView)
-        listOf(undoSmall,redoSmall).forEach(actions::addView)
-        menus.forEach {
-            actions.addView(it)
-            if (it === menus[NotebookMenu.INSERT.ordinal]) actions.addView(type)
+        listOf(backButton,title,openNotebook,status).forEach(identity::addView)
+        listOf(undoSmall,redoSmall,historyLine).forEach(actions::addView)
+        fun cluster(vararg buttons: ImageButton) {
+            buttons.forEach(actions::addView)
+            actions.addView(UiKit.dividerV(ctx,22f))
         }
-        actions.addView(UiKit.dividerV(ctx,18f))
-        listOf(splitButton,paperPad,crop,inputMode).forEach(actions::addView)
+        cluster(menus[NotebookMenu.FILE.ordinal],menus[NotebookMenu.PAGE.ordinal])
+        cluster(menus[NotebookMenu.INSERT.ordinal],type)
+        cluster(menus[NotebookMenu.READ.ordinal],menus[NotebookMenu.STUDY.ordinal])
+        cluster(splitButton,paperPad)
+        actions.addView(crop)
+        actions.addView(inputMode)
         controls.addView(rack)
         controls.addView(icon(R.drawable.ic_settings,"设置") { settings() })
         addView(identity)
@@ -124,13 +127,17 @@ internal class NotebookHeader(
         undoSmall.isEnabled=canUndo; undoSmall.alpha=if(canUndo) 1f else .32f
         redoSmall.isEnabled=canRedo; redoSmall.alpha=if(canRedo) 1f else .32f
     }
+    fun returnToStudy(wrong:Boolean) {
+        backButton.contentDescription=if(wrong) "返回错题本主页" else "返回书架"
+        backButton.tooltipText=backButton.contentDescription
+    }
     fun document(isInfinite:Boolean) {
         menus[NotebookMenu.STUDY.ordinal].visibility=if(isInfinite) GONE else VISIBLE
     }
-    fun updateSplit(on:Boolean) {
-        splitVisible=on
-        tint(splitButton,on)
-        requestLayout()
+    fun updateSplit(on:Boolean) = tint(splitButton,on)
+    fun updateScratch(open:Boolean) {
+        tint(paperPad,open)
+        paperPad.tooltipText = if (open) "关闭草稿纸" else "打开草稿纸"
     }
     fun updateCrop(on:Boolean) = tint(crop,on)
     fun editingText(on:Boolean) = tint(type,on)
@@ -142,18 +149,22 @@ internal class NotebookHeader(
         val history=folded || dock>=2 || width<dp(560)
         undoSmall.visibility=if(history) VISIBLE else GONE
         redoSmall.visibility=undoSmall.visibility
-        paperPad.visibility=if(splitVisible && width>=dp(480)) VISIBLE else GONE
         gutter=dp(if(width>=dp(960)) 32 else 16)
-        // Keep the full document menu within reach on small screens as well.
         val count=(0 until actions.childCount).count {
             actions.getChildAt(it) is ImageButton && actions.getChildAt(it).visibility==VISIBLE
         }
-        val size = minOf(dp(42), (room-dp(18))/count-2*dp(2)).coerceAtLeast(dp(20))
+        val lines = width >= dp(440)
+        val lineSpace = if (lines) (if (history) 5 else 4) * (dp(1)+2*dp(6)) else 0
+        val size = minOf(dp(if(width >= dp(1130)) 50 else 42), (room-lineSpace)/count-2*dp(2)).coerceAtLeast(dp(20))
         for (i in 0 until actions.childCount) {
-            val button=actions.getChildAt(i) as? ImageButton ?: continue
+            val button=actions.getChildAt(i)
+            if (button !is ImageButton) {
+                button.visibility = if (lines && (button !== historyLine || history)) VISIBLE else GONE
+                continue
+            }
             if(button.layoutParams.width!=size) {
                 button.layoutParams.width=size
-                val pad=minOf(dp(10), ((size-dp(20))/2).coerceAtLeast(0))
+                val pad=((size-dp(22))/2).coerceAtLeast(0)
                 button.setPadding(pad,dp(10),pad,dp(10))
                 button.forceLayout()
             }

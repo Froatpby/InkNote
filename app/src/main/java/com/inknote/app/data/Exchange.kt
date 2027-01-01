@@ -41,7 +41,6 @@ internal class Exchange {
     private fun addFile(id: String, f: File) {
         require(f.isFile)
         watch(f)
-        // PDF/scan assets are immutable in a book and can have hard links in multiple attempts.
         val sha = if (f.extension.lowercase() in setOf("png", "jpg", "jpeg", "pdf", "webp")) {
             val attrs = java.nio.file.Files.readAttributes(f.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)
             val key = "${attrs.fileKey() ?: f.absolutePath}:${attrs.size()}:${attrs.lastModifiedTime()}:${attrs.creationTime()}"
@@ -58,6 +57,7 @@ internal class Exchange {
         for (i in 0 until arr.length()) {
             val e = arr.getJSONObject(i)
             val id = e.getString("id")
+            e.remove("wrongBook")
             records["$id/e"] = e
             when (e.getString("type")) {
                 "MARKDOWN" -> records["$id/md"] = JSONObject().put("text",watch(Repo.mdFile(id)).readText())
@@ -75,6 +75,7 @@ internal class Exchange {
                             put("order",j);put("w",p.width);put("h",p.height);put("template",p.template.ordinal)
                             put("pdf",p.pdfIndex);put("bg",p.bgColor);put("bookmark",p.bookmarked);put("label",p.bookmarkLabel)
                             put("infinite",p.isInfinite);put("notes",p.notes);put("layers",p.layerState)
+                            if (p.paperStyle != PaperStyle.DEFAULT) put("paperStyle",p.paperStyle.encode())
                             put("m",JSONArray(listOf(p.marginLeft,p.marginTop,p.marginRight,p.marginBottom)))
                         }
                         p.items.forEachIndexed { k,t ->
@@ -89,10 +90,10 @@ internal class Exchange {
     }
 
     private fun encode(t: PageItem,k: Int) = JSONObject().apply {
-        put("order",k);put("meta",t.meta);put("layer",t.layer)
+        put("order",k);put("meta",StrokeStyleCodec.metadata(t));put("layer",t.layer)
         when(t) {
             is Stroke -> {
-                put("t","ink");put("color",t.color);put("width",t.width);put("kind",t.kind.ordinal)
+                put("t","ink");put("color",t.color);put("width",t.width);put("kind",StrokeStyleCodec.legacyId(t.kind))
                 val buffer=ByteBuffer.allocate(t.points.size*4)
                 buffer.asFloatBuffer().put(t.points)
                 put("pts",Base64.encodeToString(buffer.array(),Base64.NO_WRAP))
@@ -115,6 +116,7 @@ internal class Exchange {
     private fun JSONArray.f(i: Int)=getDouble(i).toFloat().also { require(it.isFinite()) }
 
     private fun decode(id: String,t: JSONObject): PageItem = with(t) {
+        var meta = optString("meta")
         val item = when(getString("t")) {
             "ink" -> {
                 val bytes=Base64.decode(getString("pts"),Base64.DEFAULT)
@@ -122,14 +124,16 @@ internal class Exchange {
                 val pts=FloatArray(bytes.size/4)
                 ByteBuffer.wrap(bytes).asFloatBuffer().get(pts)
                 require(pts.all { it.isFinite() })
-                Stroke(StrokeKind.entries[getInt("kind")],getInt("color"),f("width"),pts)
+                val style = StrokeStyleCodec.decode(getInt("kind"), meta)
+                meta = style.meta
+                Stroke(style.kind,getInt("color"),f("width"),pts)
             }
             "text" -> TextItem(getString("text"),f("x"),f("y"),f("width"),f("size"),getInt("color"))
             "image" -> getJSONArray("box").let { ImageItem(safe(getString("file")),RectF(it.f(0),it.f(1),it.f(2),it.f(3))) }
             "tape" -> getJSONArray("box").let { TapeItem(it.f(0),it.f(1),it.f(2),it.f(3),f("width"),getInt("color"),getBoolean("shown")) }
             else -> error("不支持的元素")
         }
-        item.also { it.uid=id;it.meta=optString("meta");it.layer=optString("layer","base") }
+        item.also { it.uid=id;it.meta=meta;it.layer=optString("layer","base") }
     }
     private fun safe(s: String) = s.also { require(it.matches(Regex("[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,180}"))) }
 
@@ -144,7 +148,12 @@ internal class Exchange {
             val e=records.getValue("$id/e")
             require(e.getString("id")==id)
             if(!e.isNull("parent")) parents[id]=e.getString("parent")
-            index.put(e)
+            val local = JSONObject(e.toString())
+            local.remove("wrongBook")
+            if (id !in changed) Repo.get(id)?.wrongBook?.let {
+                if (e.getString("type") == "NOTEBOOK") local.put("wrongBook", it)
+            }
+            index.put(local)
             if(id !in changed) continue
             fun copyAsset(name:String, dest:File) {
                 val f=media.getValue(records.getValue("$id/b/"+safe(name)).getString("hash"))
@@ -178,7 +187,8 @@ internal class Exchange {
                         val m=p.getJSONArray("m")
                         val page=Page(pid,Template.entries[p.optInt("template")],p.f("w"),p.f("h"),p.optInt("pdf",-1),
                             p.optInt("bg",-1),arrayListOf(),m.f(0),m.f(1),m.f(2),m.f(3),p.optBoolean("bookmark"),
-                            p.optString("label"),p.optBoolean("infinite"),p.optString("notes"),p.optString("layers"))
+                            p.optString("label"),p.optBoolean("infinite"),p.optString("notes"),p.optString("layers"),
+                            PaperStyle.decode(p.optJSONObject("paperStyle")))
                         require(page.width>0 && page.height>0)
                         for(row in items[pid].orEmpty().sortedWith(sorter)) {
                             val t=decode(safe(row.key.substringAfterLast('/')),row.value)
@@ -188,11 +198,12 @@ internal class Exchange {
                         nb.pages.add(page)
                     }
                     require(nb.pages.size in 1..10000)
+                    local.put("wrongBook", wrongBookSource(id, nb.pages) != null)
                     for (name in names) copyAsset(name,File(dir,name))
                     nb.lastPage=nb.lastPage.coerceIn(nb.pages.indices)
-                    val bytes=NotebookSerializer.write(nb)
-                    books[id] = NotebookSerializer.read(id,bytes.inputStream())
-                    File(dir,"notebook.bin").writeBytes(bytes)
+                    val file = File(dir,"notebook.bin")
+                    file.outputStream().use { NotebookSerializer.write(nb,it) }
+                    books[id] = file.inputStream().use { NotebookSerializer.read(id,it) }
                 }
             }
         }
@@ -208,7 +219,6 @@ internal class Exchange {
         File(out,"library.json").writeText(index.toString())
     }
 
-    // Build the rollback journal off the UI thread. It only becomes live at commit.
     fun prepare(out: File) {
         if (changed.isEmpty()) return
         check(unchanged()) { "本地内容已变化，将重新同步" }
@@ -262,7 +272,6 @@ internal class Exchange {
                     val dest=File(root,path)
                     if (old.isFile) {
                         dest.parentFile?.mkdirs()
-                        // Never truncate a file shared with a version or an exercise.
                         val tmp = File(dest.parentFile, ".recover-${newId()}.tmp")
                         Versions.linkOrCopy(old, tmp)
                         java.nio.file.Files.move(tmp.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)

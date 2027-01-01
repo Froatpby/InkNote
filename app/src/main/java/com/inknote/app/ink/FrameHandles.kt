@@ -4,7 +4,6 @@ import android.graphics.RectF
 import kotlin.math.abs
 import kotlin.math.min
 
-/** Move, corner resize and edge resize share hit testing in screen pixels. */
 internal object FrameHandles {
     const val MOVE = 0
     const val ROTATE = 5
@@ -28,7 +27,6 @@ internal object FrameHandles {
         if (rotation && top > ROTATE_OFFSET * density / 2 &&
             dx*dx + (top - ROTATE_OFFSET*density)*(top - ROTATE_OFFSET*density) <= radius*radius) return ROTATE
 
-        // A short line or a tiny selection still needs a usable centre and four distinct edges.
         val side = ex <= radius && (dx >= hw || dx >= hw - min(radius,hw*.42f))
         val end = ey <= radius && (dy >= hh || dy >= hh - min(radius,hh*.42f))
         if (side && end && ex*ex + ey*ey <= radius*radius) {

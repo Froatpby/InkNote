@@ -124,6 +124,14 @@ object UiKit {
         setBackgroundColor(color(ctx, R.color.bar_line))
     }
 
+    internal fun saveRetry(ctx: Context, name: String, retry: () -> Unit) =
+        pillText(ctx, "${name}未保存 · 点击重试") { retry() }.apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setTextColor(Color.WHITE)
+            background = rippleRound(ctx, 0xffa22e29.toInt(), 14f)
+        }
+
     fun pillText(ctx: Context, text: String, onClick: ((View) -> Unit)? = null): TextView = TextView(ctx).apply {
         this.text = text
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -139,7 +147,6 @@ object UiKit {
         (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
 
-    /** Preserves full text selection handles while still dispatching link clicks on quick tap. */
     fun selectableLinkMovementMethod(ctx: Context): MovementMethod = object : ArrowKeyMovementMethod() {
         private val slop = dpF(ctx, 10f)
         private var downX = 0f
@@ -197,13 +204,12 @@ enum class ToolGlyph(val label: String) {
     LASSO("套索"),
     IMAGE("图片"),
     TEXT("文字"),
-    HAND("浏览"), CASE("笔盒"),
+    HAND("浏览"),
+    BRUSH("毛笔"),
+    CHISEL("斜头笔"),
+    DASHED("虚线笔"),
 }
 
-/**
- * Custom-drawn distinctive upright tool button (GoodNotes / Notein / Apple PencilKit inspired).
- * Shows an unmistakable realistic tip/glyph colored with the tool's live ink color + micro label.
- */
 class ToolButtonView(
     ctx: Context,
     val glyph: ToolGlyph,
@@ -211,8 +217,6 @@ class ToolButtonView(
 ) : View(ctx) {
 
     var iconOnly = false
-    var caseTool: String? = null
-        set(value) { if (field != value) { field = value; invalidate() } }
     var accentColor: Int = 0xFF1F2430.toInt()
         set(v) { if (field != v) { field = v; invalidate() } }
     var isPicked: Boolean = false
@@ -249,7 +253,6 @@ class ToolButtonView(
 
     private fun solidAccent(): Int {
         val c = if (Color.alpha(accentColor) < 255) (accentColor or 0xFF000000.toInt()) else accentColor
-        // If pure white ink is picked on light bar, darken outline slightly when drawing body
         return c
     }
 
@@ -289,6 +292,9 @@ class ToolButtonView(
             ToolGlyph.PEN -> drawFountainPen(c, cx, topY, botY, iconColor)
             ToolGlyph.PENCIL -> drawPencil(c, cx, topY, botY, iconColor)
             ToolGlyph.HIGHLIGHTER -> drawHighlighter(c, cx, topY, botY, iconColor)
+            ToolGlyph.BRUSH -> drawBrush(c, cx, topY, botY, iconColor)
+            ToolGlyph.CHISEL -> drawChisel(c, cx, topY, botY, iconColor)
+            ToolGlyph.DASHED -> drawDashedPen(c, cx, topY, botY, iconColor)
             ToolGlyph.TAPE -> drawTape(c, cx, midY, iconColor)
             ToolGlyph.LASER -> drawLaser(c, cx, topY, botY, iconColor)
             ToolGlyph.ERASER -> drawEraser(c, cx, midY, iconColor)
@@ -296,26 +302,18 @@ class ToolButtonView(
             ToolGlyph.IMAGE -> drawImage(c, cx, midY, if (isPicked) brand else iconColor)
             ToolGlyph.TEXT -> drawTextTool(c, cx, midY, if (isPicked) brand else iconColor)
             ToolGlyph.HAND -> drawHand(c, cx, midY, if (isPicked) brand else iconColor)
-            ToolGlyph.CASE -> {
-                pStroke.color = if (isPicked) brand else iconColor
-                pStroke.strokeWidth = 1.5f * d
-                rect.set(cx - 10*d, midY - 7*d, cx + 10*d, midY + 7*d)
-                c.drawRoundRect(rect, 3*d, 3*d, pStroke)
-                for (j in -1..1) c.drawLine(cx + j*5*d, midY - 3*d, cx + j*5*d, midY + 3*d, pStroke)
-            }
         }
         c.restore()
 
         if (iconOnly) return
         pText.color = if (isPicked) brand else dimColor
         pText.isFakeBoldText = isPicked
-        c.drawText(caseTool ?: glyph.label, cx, h - 5.5f * d, pText)
+        c.drawText(glyph.label, cx, h - 5.5f * d, pText)
     }
 
     private fun drawFountainPen(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
         val ink = solidAccent()
         val nibBot = top + 14.5f * d
-        // Fountain pen metallic nib (pointed diamond silhouette)
         path.rewind()
         path.moveTo(cx, top)
         path.lineTo(cx + 5.2f * d, top + 8.5f * d)
@@ -328,18 +326,15 @@ class ToolButtonView(
         pStroke.color = outline; pStroke.strokeWidth = 1.15f * d
         c.drawPath(path, pStroke)
 
-        // Ink slit + breather hole (signature fountain pen detail!)
         pStroke.color = outline; pStroke.strokeWidth = 1.0f * d
         c.drawLine(cx, top + 0.8f * d, cx, top + 7.5f * d, pStroke)
         pFill.color = ink
         c.drawCircle(cx, top + 8.2f * d, 1.5f * d, pFill)
 
-        // Metallic gold/silver ring collar
         rect.set(cx - 4.4f * d, nibBot, cx + 4.4f * d, nibBot + 2.6f * d)
         pFill.color = 0xFF94A3B8.toInt()
         c.drawRoundRect(rect, 1f * d, 1f * d, pFill)
 
-        // Colored barrel below collar
         path.rewind()
         path.moveTo(cx - 4.4f * d, nibBot + 2.6f * d)
         path.lineTo(cx + 4.4f * d, nibBot + 2.6f * d)
@@ -356,7 +351,6 @@ class ToolButtonView(
     private fun drawPencil(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
         val bodyColor = solidAccent()
         val woodBot = top + 11.5f * d
-        // Sharpened beige wood cone
         path.rewind()
         path.moveTo(cx, top)
         path.lineTo(cx + 5.4f * d, woodBot)
@@ -365,7 +359,6 @@ class ToolButtonView(
         pFill.color = 0xFFF2CFA0.toInt()
         c.drawPath(path, pFill)
 
-        // Graphite point tip
         path.rewind()
         path.moveTo(cx, top)
         path.lineTo(cx + 2.2f * d, top + 4.8f * d)
@@ -374,14 +367,11 @@ class ToolButtonView(
         pFill.color = 0xFF2B2F36.toInt()
         c.drawPath(path, pFill)
 
-        // Hexagonal barrel with 3 facets
         rect.set(cx - 5.4f * d, woodBot, cx + 5.4f * d, bot)
         pFill.color = bodyColor
         c.drawRect(rect, pFill)
-        // Center lighter facet sheen
         pFill.color = 0x30FFFFFF
         c.drawRect(cx - 1.8f * d, woodBot, cx + 1.8f * d, bot, pFill)
-        // Outer outline + wood scallops
         pStroke.color = outline; pStroke.strokeWidth = 1.15f * d
         path.rewind()
         path.moveTo(cx, top)
@@ -391,7 +381,6 @@ class ToolButtonView(
         path.lineTo(cx - 5.4f * d, woodBot)
         path.close()
         c.drawPath(path, pStroke)
-        // Facet lines
         pStroke.strokeWidth = 0.85f * d
         c.drawLine(cx - 1.8f * d, woodBot, cx - 1.8f * d, bot, pStroke)
         c.drawLine(cx + 1.8f * d, woodBot, cx + 1.8f * d, bot, pStroke)
@@ -400,7 +389,6 @@ class ToolButtonView(
 
     private fun drawHighlighter(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
         val neon = solidAccent()
-        // Broad slanted chisel nib!
         val nibBot = top + 9.5f * d
         path.rewind()
         path.moveTo(cx - 4.2f * d, top + 3.2f * d)
@@ -413,7 +401,6 @@ class ToolButtonView(
         pStroke.color = outline; pStroke.strokeWidth = 1.1f * d
         c.drawPath(path, pStroke)
 
-        // Beveled gray/white plastic collar
         val colBot = nibBot + 5.5f * d
         path.rewind()
         path.moveTo(cx - 5.2f * d, nibBot)
@@ -425,14 +412,93 @@ class ToolButtonView(
         c.drawPath(path, pFill)
         c.drawPath(path, pStroke)
 
-        // Chunky highlighter body
         rect.set(cx - 7.4f * d, colBot, cx + 7.4f * d, bot)
         pFill.color = neon
         c.drawRect(rect, pFill)
         c.drawRect(rect, pStroke)
-        // Bright center stripe
         pFill.color = 0x55FFFFFF
         c.drawRect(cx - 2.4f * d, colBot + 1f * d, cx + 2.4f * d, bot - 1f * d, pFill)
+    }
+
+    private fun drawBrush(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
+        val collar = top + 15*d
+        path.rewind()
+        path.moveTo(cx + 3*d, top)
+        path.cubicTo(cx - d, top + 4*d, cx - 8*d, top + 7*d, cx - 4*d, collar)
+        path.lineTo(cx + 4*d, collar)
+        path.cubicTo(cx + 8*d, top + 9*d, cx + d, top + 6*d, cx + 3*d, top)
+        path.close()
+        pFill.color = solidAccent()
+        c.drawPath(path, pFill)
+        pStroke.color = outline
+        pStroke.strokeWidth = d
+        c.drawPath(path, pStroke)
+        path.rewind()
+        path.moveTo(cx - 2.5f*d, collar - 2*d)
+        path.quadTo(cx - 4*d, top + 9*d, cx, top + 5*d)
+        pStroke.color = 0x88FFFFFF.toInt()
+        c.drawPath(path, pStroke)
+        pFill.color = 0xFFCC8945.toInt()
+        c.drawRect(cx - 2.8f*d, collar, cx + 2.8f*d, bot, pFill)
+        pFill.color = 0xFFF7D192.toInt()
+        c.drawRect(cx - 1.7f*d, collar, cx - .5f*d, bot, pFill)
+        pFill.color = 0xFF4C372B.toInt()
+        c.drawRoundRect(cx - 4*d, collar, cx + 4*d, collar + 5*d, d, d, pFill)
+        pFill.color = 0xFFFFCC73.toInt()
+        c.drawRect(cx - 4*d, collar + d, cx + 4*d, collar + 2*d, pFill)
+    }
+
+    private fun drawChisel(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
+        val neck = top + 13*d
+        path.rewind()
+        path.moveTo(cx - 6*d, top)
+        path.lineTo(cx + 6*d, top + 6*d)
+        path.lineTo(cx + 4*d, neck)
+        path.lineTo(cx - 4*d, neck)
+        path.close()
+        pFill.color = solidAccent()
+        c.drawPath(path, pFill)
+        pStroke.color = outline
+        pStroke.strokeWidth = d
+        c.drawPath(path, pStroke)
+        pStroke.color = 0xAAFFFFFF.toInt()
+        c.drawLine(cx - 2*d, top + 3*d, cx - 1.5f*d, neck - 2*d, pStroke)
+        c.drawLine(cx + 2*d, top + 5*d, cx + 1.5f*d, neck - 2*d, pStroke)
+        rect.set(cx - 5*d, neck, cx + 5*d, bot)
+        pFill.color = 0xFFB3BFCC.toInt()
+        c.drawRoundRect(rect, 1.5f*d, 1.5f*d, pFill)
+        pFill.color = 0xFFE4EAF0.toInt()
+        c.drawRect(cx - 3*d, neck + d, cx - d, bot - d, pFill)
+        pFill.color = solidAccent()
+        c.drawRect(cx - 5*d, bot - 5*d, cx + 5*d, bot - 2*d, pFill)
+        pStroke.color = outline
+        c.drawRoundRect(rect, 1.5f*d, 1.5f*d, pStroke)
+    }
+
+    private fun drawDashedPen(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
+        val x = cx + 5*d
+        path.rewind()
+        path.moveTo(x - 4*d, top + d)
+        path.cubicTo(cx - 15*d, top + 4*d, cx + d, bot - 7*d, cx - 10*d, bot)
+        pDash.strokeWidth = 2.1f*d
+        pDash.color = outline
+        c.drawPath(path, pDash)
+        path.rewind()
+        path.moveTo(x, top)
+        path.lineTo(x + 3.5f*d, top + 9*d)
+        path.lineTo(x - 3.5f*d, top + 9*d)
+        path.close()
+        pFill.color = 0xFFB3BFCC.toInt()
+        c.drawPath(path, pFill)
+        pStroke.strokeWidth = d
+        pStroke.color = outline
+        c.drawPath(path, pStroke)
+        rect.set(x - 4*d, top + 9*d, x + 4*d, bot)
+        pFill.color = solidAccent()
+        c.drawRoundRect(rect, d, d, pFill)
+        c.drawRoundRect(rect, d, d, pStroke)
+        pFill.color = 0x99FFFFFF.toInt()
+        c.drawRect(x - 4*d, top + 12*d, x + 4*d, top + 14*d, pFill)
     }
 
     private fun drawTape(c: Canvas, cx: Float, cy: Float, outline: Int) {
@@ -442,7 +508,6 @@ class ToolButtonView(
         rect.set(cx - 10.5f * d, cy - 5.2f * d, cx + 10.5f * d, cy + 5.2f * d)
         pFill.color = col
         c.drawRoundRect(rect, 2.5f * d, 2.5f * d, pFill)
-        // Diagonal white stripes
         pStroke.color = 0xAAFFFFFF.toInt(); pStroke.strokeWidth = 2.0f * d
         var x = cx - 8f * d
         while (x <= cx + 8f * d) {
@@ -456,14 +521,12 @@ class ToolButtonView(
 
     private fun drawLaser(c: Canvas, cx: Float, top: Float, bot: Float, outline: Int) {
         val dotY = top + 5.5f * d
-        // Glowing red halo
         pFill.color = 0x33EF4444
         c.drawCircle(cx, dotY, 6.2f * d, pFill)
         pFill.color = 0x66EF4444
         c.drawCircle(cx, dotY, 3.8f * d, pFill)
         pFill.color = 0xFFEF4444.toInt()
         c.drawCircle(cx, dotY, 2.1f * d, pFill)
-        // Sleek pointer barrel below
         pStroke.color = 0x88EF4444.toInt(); pStroke.strokeWidth = 1.2f * d
         c.drawLine(cx, dotY + 3.5f * d, cx, top + 14.5f * d, pStroke)
         path.rewind()
@@ -481,15 +544,12 @@ class ToolButtonView(
     private fun drawEraser(c: Canvas, cx: Float, cy: Float, outline: Int) {
         c.save()
         c.rotate(-35f, cx, cy)
-        // Top pink rubber tip
         rect.set(cx - 8.5f * d, cy - 5.8f * d, cx - 0.5f * d, cy + 5.8f * d)
         pFill.color = 0xFFFDA4AF.toInt()
         c.drawRoundRect(rect, 2.2f * d, 2.2f * d, pFill)
-        // Bottom white/blue sleeve
         rect.set(cx - 1.5f * d, cy - 5.8f * d, cx + 8.5f * d, cy + 5.8f * d)
         pFill.color = 0xFFE2E8F0.toInt()
         c.drawRoundRect(rect, 2.2f * d, 2.2f * d, pFill)
-        // Outline
         rect.set(cx - 8.5f * d, cy - 5.8f * d, cx + 8.5f * d, cy + 5.8f * d)
         pStroke.color = outline; pStroke.strokeWidth = 1.25f * d
         c.drawRoundRect(rect, 2.2f * d, 2.2f * d, pStroke)
@@ -536,7 +596,6 @@ class ToolButtonView(
 
     private fun drawHand(c: Canvas, cx: Float, cy: Float, color: Int) {
         pStroke.color = color; pStroke.strokeWidth = 1.5f * d
-        // Simple clean palm & fingers
         val yB = cy + 7.5f * d
         c.drawLine(cx - 4.5f * d, cy - 4f * d, cx - 4.5f * d, cy + 2f * d, pStroke)
         c.drawLine(cx - 1.5f * d, cy - 7.5f * d, cx - 1.5f * d, cy + 1.5f * d, pStroke)
@@ -547,8 +606,7 @@ class ToolButtonView(
     }
 }
 
-/** Circular color swatch button with a selection ring. */
-class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
+class ColorDotView(ctx: Context, private val sizeDp: Float = 28f) : View(ctx) {
     var dotColor: Int = Color.BLACK
         set(v) { if (field != v) { field = v; invalidate() } }
     var isPicked: Boolean = false
@@ -577,7 +635,7 @@ class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
 
     override fun onDraw(c: Canvas) {
         val cx = width / 2f; val cy = height / 2f
-        val maxR = minOf(cx, cy) - 2 * d
+        val maxR = minOf(cx, cy, sizeDp * d / 2f) - 2 * d
         val display = if (Color.alpha(dotColor) < 255) (dotColor or 0xFF000000.toInt()) else dotColor
         val r = if (isPicked) maxR - 3 * d else maxR - 1.5f * d
         fill.color = display
@@ -600,8 +658,7 @@ class ColorDotView(ctx: Context, sizeDp: Float = 28f) : View(ctx) {
     }
 }
 
-/** Circular stroke-width indicator dot (like GoodNotes' 3 width slots). */
-class WidthDotView(ctx: Context, sizeDp: Float = 30f) : View(ctx) {
+class WidthDotView(ctx: Context, private val sizeDp: Float = 30f) : View(ctx) {
     var radiusFraction: Float = 0.35f
         set(v) {
             val value = v.coerceIn(0.15f, 0.72f)
@@ -628,7 +685,7 @@ class WidthDotView(ctx: Context, sizeDp: Float = 30f) : View(ctx) {
 
     override fun onDraw(c: Canvas) {
         val cx = width / 2f; val cy = height / 2f
-        val maxR = minOf(cx, cy) - 1.5f * d
+        val maxR = minOf(cx, cy, sizeDp * d / 2f) - 1.5f * d
         val radius = maxR * radiusFraction
         if (isPicked) {
             fill.color = UiKit.color(context, R.color.brand)
@@ -636,7 +693,6 @@ class WidthDotView(ctx: Context, sizeDp: Float = 30f) : View(ctx) {
             fill.color = UiKit.color(context, R.color.tool_sel)
             c.drawCircle(cx, cy, maxR - 1.4f*d, fill)
         }
-        // A white or translucent pen must still have visible width choices.
         val ink = dotColor or 0xff000000.toInt()
         if (Color.luminance(ink) > 0.7f) {
             fill.color = UiKit.color(context, R.color.icon_dim)
@@ -676,8 +732,11 @@ internal fun Context.settingChoices(labels:List<String>,selected:Int,change:(Int
                 textSize=13f
                 text=label
                 isChecked=i==selected
-                setOnClickListener { highlight(i);change(i) }
+                setOnClickListener { change(i) }
             },RadioGroup.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))
+        }
+        setOnCheckedChangeListener { _, id ->
+            highlight(if (id == View.NO_ID) -1 else indexOfChild(findViewById(id)))
         }
         highlight(selected)
     }

@@ -21,6 +21,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
+import androidx.core.view.WindowCompat
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -28,16 +29,31 @@ import com.inknote.app.App
 import com.inknote.app.Prefs
 import com.inknote.app.R
 import com.inknote.app.data.Exporter
+import com.inknote.app.data.XMindParser
 import com.inknote.app.data.OfficeImporter
 import com.inknote.app.data.Repo
 import com.inknote.app.data.LanSync
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.inknote.app.model.*
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.parser.Parser
+import org.commonmark.renderer.text.TextContentRenderer
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Future
+
+private object ShelfMarkdown {
+    private val extensions = listOf(TablesExtension.create())
+    private val parser = Parser.builder().extensions(extensions).build()
+    private val renderer = TextContentRenderer.builder().extensions(extensions).build()
+
+    fun preview(source: String): String = renderer.render(parser.parse(source))
+        .lineSequence().map { it.trim() }.filter { it.isNotEmpty() && it != "***" }
+        .take(8).joinToString("\n").take(1024)
+}
 
 class LibraryActivity : AppearanceActivity() {
 
@@ -58,8 +74,16 @@ class LibraryActivity : AppearanceActivity() {
         SIZE("按大小"),
     }
 
+    private enum class ShelfUpdate { SELECTION, SIZE }
+
     private var activeTab = NavTab.ALL
     private var currentFolderId: String? = null
+    private var locatedId: String? = null
+    private val clearLocation = Runnable {
+        val index = currentVisibleItems.indexOfFirst { it.id == locatedId }
+        locatedId = null
+        if (index >= 0) adapter.notifyItemChanged(index)
+    }
     private var searchQuery: String = ""
     private var sortBy: SortBy = SortBy.MODIFIED
     private var isListMode: Boolean = false
@@ -70,7 +94,7 @@ class LibraryActivity : AppearanceActivity() {
     @Volatile private var sizeLoadGen = 0
     private val mdSnippetCache = LruCache<String, String>(128)
     private val pendingSnippets = HashMap<String, TextView>()
-    private val pendingCovers = HashMap<String, ImageView>()
+    private val pendingCovers = HashMap<ImageView, Future<*>>()
 
     private lateinit var sidebar: ScrollView
     private lateinit var sidebarDivider: View
@@ -122,8 +146,16 @@ class LibraryActivity : AppearanceActivity() {
     private val importBackupDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) confirmImportBackupZip(uri)
     }
+    private val backupTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        incrementalBackup().selectTree(uri)
+    }
+    private fun incrementalBackup(): BackupPanel = BackupPanel(this, { backupTree.launch(null) }, ::refreshShelf)
 
     private var incomingIntentHandled = false
+    private val openNotebook = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.data?.getBooleanExtra(EditorActivity.EXTRA_RETURN_TO_WRONG_BOOKS,false)==true)
+            Study.show(this,Study.Kind.WRONG)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -133,7 +165,7 @@ class LibraryActivity : AppearanceActivity() {
         buildUi()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (selectMode) { exitSelectMode(); return }
+                if (selectMode) { cancelSelection(); return }
                 if (searchQuery.isNotEmpty()) { searchEt.setText(""); return }
                 val cur = currentFolderId
                 if (cur != null) {
@@ -149,11 +181,15 @@ class LibraryActivity : AppearanceActivity() {
             }
         })
         if (!incomingIntentHandled) handleIncomingIntent(intent)
+        savedInstanceState?.getString("studyHome")?.let { name ->
+            Study.Kind.entries.find { it.name==name }?.let { Study.show(this,it) }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("incomingIntentHandled", incomingIntentHandled)
+        studyHome?.takeIf { it.isShowing }?.let { outState.putString("studyHome",it.kind.name) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -182,7 +218,7 @@ class LibraryActivity : AppearanceActivity() {
         LanSync.start(code,{onShelf && hasWindowFocus()}) { ok,msg ->
             if(onShelf) {
                 if(ok) {
-                    coverCache.evictAll(); mdSnippetCache.evictAll(); sizeCache.clear()
+                    clearCovers(); mdSnippetCache.evictAll(); sizeCache.clear()
                     refreshShelf()
                 }
                 if(manual || msg.contains("冲突")) Toast.makeText(this,msg,Toast.LENGTH_LONG).show()
@@ -211,18 +247,26 @@ class LibraryActivity : AppearanceActivity() {
         App.main.postDelayed(backgroundSync,2200)
 
         super.onResume()
-        coverCache.evictAll()
+        clearCovers()
         mdSnippetCache.evictAll()
         sizeCache.clear()
         if (currentFolderId != null && Repo.getActive(currentFolderId) == null) currentFolderId = null
         refreshShelf()
     }
 
-    override fun onDestroy() {
+    private fun clearCovers() {
+        for ((image, task) in pendingCovers) {
+            image.tag = null
+            task.cancel(false)
+        }
+        pendingCovers.clear()
         coverCache.evictAll()
+    }
+
+    override fun onDestroy() {
+        clearCovers()
         mdSnippetCache.evictAll()
         pendingSnippets.clear()
-        pendingCovers.clear()
         sizeLoadGen++
         super.onDestroy()
     }
@@ -253,24 +297,27 @@ class LibraryActivity : AppearanceActivity() {
     private fun seedSampleIfFirstLaunch() {
         if (Prefs.getInt("seeded", 0) != 0) return
         Prefs.putInt("seeded", 1)
-        if (Repo.children(null).isNotEmpty()) return
+        if (Repo.all().isNotEmpty()) return
 
-        val nb = Repo.createNotebook("快速笔记", null, Repo.COVER_COLORS[0], Template.LINED, Page.PAPER_WHITE, Page.A4_W, Page.A4_H)
+        val paper = defaultPaper(false)
+        val nb = Repo.createNotebook("快速笔记", null, Repo.COVER_COLORS[0], paper.template, paper.background,
+            Page.A4_W, Page.A4_H, paperStyle = paper.style)
         Repo.loadNotebook(nb.id)?.let { loaded ->
             if (loaded.pages.isNotEmpty()) {
                 App.bg {
                     Exporter.saveCover(nb.id, loaded.pages[0], Repo.notebookDir(nb.id), null)
-                    App.ui { if (!isFinishing && !isDestroyed) { coverCache.evictAll(); refreshShelf() } }
+                    App.ui { if (!isFinishing && !isDestroyed) { clearCovers(); refreshShelf() } }
                 }
             }
         }
+        val appName = getString(R.string.app_name)
         val guide = Repo.createMarkdown(
-            "墨记使用指南",
+            "$appName 使用指南",
             null,
             """
-            # 欢迎使用墨记 InkNote
+            # 欢迎使用 $appName
 
-            **墨记**是为平板手写与文档阅读打造的原生笔记应用，融合了低延迟压感墨水、PDF 留白批注、记忆胶带与 Markdown 阅读体验。
+            **$appName** 支持平板手写、PDF 留白批注、记忆胶带与 Markdown 阅读。
 
             ---
 
@@ -278,21 +325,23 @@ class LibraryActivity : AppearanceActivity() {
 
             | 功能 | 说明 |
             | --- | --- |
-            | **区分度笔具图标** | 钢笔笔尖、木质铅笔、斜头荧光笔、胶带、激光笔、双色橡皮一眼区分 |
+            | **七种笔具** | 用毛笔写出笔锋、斜头笔写标题、虚线笔画辅助线。点调色盘临时换笔，点「管理笔具」固定常用笔或调整顺序 |
+            | **压感与笔触** | 再点一次当前笔具进入设置，可调整防抖和粗细。长按错题解析或复习页的「手写」可换笔 |
             | **PDF 侧边扩展留白** | 打开 PDF 点击**「页面 → 扩展页边留白」**，一键扩展右侧/双侧/底部笔记区并可配横线方格 |
             | **记忆遮挡胶带** | 拖拽遮住公式或答案，复习时单指轻点即可半透明展开查看 |
             | **涂抹自动擦除** | 写错后直接用笔快速来回涂画，自动擦除下方笔迹无需切橡皮 |
             | **激光笔演示** | 红色/蓝色光束轨迹自动淡出，适合讲题或投屏演示 |
             | **套索移动缩放旋转** | 圈选仅显示干净虚线轨迹，选中后可拖动、角点缩放、顶部圆点旋转、改色 |
             | **防误触与手势** | 默认「仅笔书写」，双指轻点撤销、三指轻点重做，画完停顿自动规整图形 |
-            | **书签大纲** | 顶部书签图标一键标记重点页，长按可自定义章节名，页面管理内按书签筛选 |
+            | **页面总览** | 点右下角页码打开总览，输入页码或滑动选页，点「跳转」打开目标页。长按页码可快速跳转 |
+            | **书签大纲** | 在页面总览中点缩略图下方的「⋮」添加书签，切换到书签大纲查看重点页 |
             | **Markdown 一体化** | 支持目录、搜索、护眼背景、分屏编辑，以及**一键转为可手写批注笔记本** |
 
             ## 快速上手
 
             - [x] 在书架顶部直接点击 **新建笔记** 或 **导入** 开始记录
             - [x] 在 PDF 页面点击**页面 → 扩展页边留白**，把教材右侧扩出横线/方格笔记栏
-            - [x] 再次点击当前选中的工具、颜色点或粗细点，可打开高级设置自定义槽位
+            - [x] 笔栏显示前三档粗细。点调色盘可选全部五档，再点已选中的粗细可微调
             - [ ] 点击右上角 **文件 → 转为可手写批注的笔记本**，体验把 Markdown 变成手写笔记！
 
             > 提示：点击书架卡片右上角的星星图标可将重要笔记加入左侧「星标收藏」。
@@ -301,35 +350,45 @@ class LibraryActivity : AppearanceActivity() {
         Repo.toggleStar(guide.id)
     }
 
-    // ========================================================================= Layout & UI
 
     private fun isWideScreen(): Boolean {
         val dm = resources.displayMetrics
-        return dm.widthPixels / dm.density >= 620f
+        return dm.widthPixels / dm.density >= 620f && Themes.current?.side != 2
     }
 
-    private fun calcSpans(): Int {
-        val dm = resources.displayMetrics
-        val totalDp = dm.widthPixels / dm.density
-        val contentDp = if (isWideScreen()) totalDp - 220f else totalDp
-        return (contentDp / 172f).toInt().coerceIn(2, 6)
+    private fun calcSpans(width: Int): Int {
+        if (isListMode) return 1
+        val dp = width / resources.displayMetrics.density
+        return Themes.current?.gridColumns(dp) ?: (dp / 151f).toInt().coerceIn(2, 6)
     }
 
     private fun updateResponsiveLayout() {
         val wide = isWideScreen()
         sidebar.visibility = if (wide) View.VISIBLE else View.GONE
-        sidebarDivider.visibility = if (wide) View.VISIBLE else View.GONE
+        sidebarDivider.visibility = if (wide && Themes.current == null) View.VISIBLE else View.GONE
         narrowNavBtn.visibility = if (wide) View.GONE else View.VISIBLE
-        gridLayoutManager.spanCount = if (isListMode) 1 else calcSpans()
     }
 
+    @Suppress("DEPRECATION")
+    override fun systemBars() {
+        super.systemBars()
+        val scene = Themes.current != null
+        WindowCompat.setDecorFitsSystemWindows(window, !scene)
+        if (scene) window.statusBarColor = Color.TRANSPARENT
+        window.isStatusBarContrastEnforced = !scene
+        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars =
+            !scene && resources.getBoolean(R.bool.light_bars)
+    }
+
+    private var shelfTheme = Themes.current
     private fun buildUi() {
+        shelfTheme = Themes.current
+        val theme = shelfTheme
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(UiKit.color(this@LibraryActivity, R.color.bar))
         }
 
-        // ==================== LEFT SIDEBAR ====================
         sidebar = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@LibraryActivity, 218f), ViewGroup.LayoutParams.MATCH_PARENT)
             isFillViewport = true
@@ -342,44 +401,30 @@ class LibraryActivity : AppearanceActivity() {
             setPadding(UiKit.dp(this@LibraryActivity, 12f), UiKit.dp(this@LibraryActivity, 14f), UiKit.dp(this@LibraryActivity, 12f), UiKit.dp(this@LibraryActivity, 12f))
         }
 
-        // Brand Header
         val brandRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(UiKit.dp(this@LibraryActivity, 6f), UiKit.dp(this@LibraryActivity, 4f), UiKit.dp(this@LibraryActivity, 6f), UiKit.dp(this@LibraryActivity, 16f))
         }
-        val logoBadge = FrameLayout(this).apply {
+        val logoBadge = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@LibraryActivity, 36f), UiKit.dp(this@LibraryActivity, 36f)).apply {
                 marginEnd = UiKit.dp(this@LibraryActivity, 10f)
             }
-            logo = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Palette.current[R.color.brand], Palette.current[R.color.brand_dark]),
-            ).apply { cornerRadius = UiKit.dpF(this@LibraryActivity, 10f) }
-            background = logo
-            addView(ImageView(this@LibraryActivity).apply {
-                setImageResource(R.drawable.ic_pen)
-                imageTintList = ColorStateList.valueOf(Color.WHITE)
-                layoutParams = FrameLayout.LayoutParams(UiKit.dp(this@LibraryActivity, 20f), UiKit.dp(this@LibraryActivity, 20f), Gravity.CENTER)
-            })
+            setImageResource(R.mipmap.ic_launcher)
+            studioIcon("logo")
         }
-        val brandTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        brandTextCol.addView(TextView(this).apply {
-            text = "墨记"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        brandRow.addView(logoBadge)
+        brandRow.addView(TextView(this).apply {
+            setText(R.string.app_name)
+            theme?.let { typeface = it.typeface }
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            setAutoSizeTextTypeUniformWithConfiguration(12, 18, 1, TypedValue.COMPLEX_UNIT_SP)
             setTextColor(UiKit.color(this@LibraryActivity, R.color.icon))
             paint.isFakeBoldText = true
-        })
-        brandTextCol.addView(TextView(this).apply {
-            text = "InkNote"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setTextColor(UiKit.color(this@LibraryActivity, R.color.icon_dim))
-        })
-        brandRow.addView(logoBadge)
-        brandRow.addView(brandTextCol)
+        }, LinearLayout.LayoutParams(0, UiKit.dp(this, 36f), 1f))
         navigation.addView(brandRow)
 
-        // Primary Nav Tabs
         fun addNavItem(tab: NavTab, iconRes: Int) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -397,6 +442,12 @@ class LibraryActivity : AppearanceActivity() {
             }
             val iv = ImageView(this).apply {
                 setImageResource(iconRes)
+                when (tab) {
+                    NavTab.ALL -> studioIcon("all")
+                    NavTab.RECENT -> studioIcon("recent")
+                    NavTab.STARRED -> studioIcon("star")
+                    else -> Unit
+                }
                 layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@LibraryActivity, 19f), UiKit.dp(this@LibraryActivity, 19f)).apply {
                     marginEnd = UiKit.dp(this@LibraryActivity, 10f)
                 }
@@ -435,6 +486,7 @@ class LibraryActivity : AppearanceActivity() {
             row.addView(ImageView(this).apply {
                 setImageResource(iconRes)
                 imageTintList = ColorStateList.valueOf(UiKit.color(this@LibraryActivity, R.color.icon_dim))
+                if (iconRes == R.drawable.ic_settings) studioIcon("settings")
                 layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@LibraryActivity, 18f), UiKit.dp(this@LibraryActivity, 18f)).apply {
                     marginEnd = UiKit.dp(this@LibraryActivity, 10f)
                 }
@@ -457,7 +509,6 @@ class LibraryActivity : AppearanceActivity() {
         addNavItem(NavTab.XMIND, R.drawable.ic_map)
         addNavItem(NavTab.MARKDOWN, R.drawable.ic_doc)
 
-        // Sidebar folders section
         val folderHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -479,7 +530,6 @@ class LibraryActivity : AppearanceActivity() {
         navigation.addView(sidebarFolderList)
         navigation.addView(Space(this), LinearLayout.LayoutParams(1, 0, 1f))
 
-        // Bottom storage/backup & settings rows
         navigation.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this@LibraryActivity, 1f)).apply {
                 bottomMargin = UiKit.dp(this@LibraryActivity, 6f)
@@ -499,14 +549,12 @@ class LibraryActivity : AppearanceActivity() {
         }
         outer.addView(sidebarDivider)
 
-        // ==================== RIGHT MAIN WORKSPACE ====================
         val mainPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.color(this@LibraryActivity, R.color.desk))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -534,7 +582,6 @@ class LibraryActivity : AppearanceActivity() {
         breadScroll.addView(breadcrumbBox)
         topBar.addView(breadScroll)
 
-        // Search Box
         val searchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -569,8 +616,6 @@ class LibraryActivity : AppearanceActivity() {
                     searchQuery = next
                     clearSearchBtn.visibility = if (searchQuery.isNotEmpty()) View.VISIBLE else View.GONE
                     if (filtering && searchGeneration == Repo.libraryGeneration.get()) {
-                        // The folder tree and tab counts are unchanged while
-                        // refining a search. Only the result list needs work.
                         searchTitle?.text = "搜索「$searchQuery」"
                         showEntries(Repo.search(searchQuery), refining = true)
                     } else refreshShelf()
@@ -588,7 +633,6 @@ class LibraryActivity : AppearanceActivity() {
         searchEt.setOnEditorActionListener { _,_,_-> ContentSearch.dialog(this,searchQuery);true }
         topBar.addView(searchBox)
 
-        mainPane.addView(topBar)
         actions = ShelfActions(this, notebook = ::showCreateNotebookDialog, folder = { showCreateFolderDialog() },
             map = ::showCreateXMindDialog, markdown = ::showCreateMarkdownDialog, importFiles = ::showImportDocDialog,
             sort = ::showSortMenu, changeView = {
@@ -596,14 +640,15 @@ class LibraryActivity : AppearanceActivity() {
                 Prefs.putInt("shelfListMode", if (isListMode) 1 else 0)
                 refreshShelf()
             }, select = { enterSelectMode(null) })
-        mainPane.addView(actions)
+        mainPane.addView(shelfHeader(this, topBar, searchBox, actions).apply {
+            if (theme == null) setBackgroundColor(Palette.current[R.color.bar])
+        })
 
         mainPane.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this@LibraryActivity, 1f))
             setBackgroundColor(UiKit.color(this@LibraryActivity, R.color.bar_line))
         })
 
-        // Batch Multi-Select Action Bar
         batchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -631,7 +676,7 @@ class LibraryActivity : AppearanceActivity() {
                 currentVisibleItems.forEach { selectedIds.add(it.id) }
             }
             updateBatchBarUi()
-            adapter.notifyItemRangeChanged(0, adapter.itemCount, Unit)
+            adapter.notifyItemRangeChanged(0, adapter.itemCount, ShelfUpdate.SELECTION)
         }.apply { (layoutParams as LinearLayout.LayoutParams).marginStart = 0 }
         batchCountTv = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
@@ -665,22 +710,27 @@ class LibraryActivity : AppearanceActivity() {
         batchPermDeleteBtn = batchActionBtn("彻底删除", 0xFFDC2626.toInt()) {
             if (selectedIds.isNotEmpty()) confirmPermanentDelete(selectedIds.toList())
         }
-        val batchDoneBtn = batchActionBtn("完成", UiKit.color(this, R.color.icon_dim)) { exitSelectMode() }
-        batchBar.addView(batchSelectAllBtn)
-        batchBar.addView(batchCountTv)
-        batchBar.addView(batchMoveBtn)
-        batchBar.addView(batchStarBtn)
-        batchBar.addView(batchDeleteBtn)
-        batchBar.addView(batchRestoreBtn)
-        batchBar.addView(batchPermDeleteBtn)
-        batchBar.addView(batchDoneBtn)
-        mainPane.addView(HorizontalScrollView(this).apply {
+        val batchDoneBtn = batchActionBtn("完成", UiKit.color(this, R.color.brand)) { cancelSelection() }.apply {
+            background = UiKit.rippleRound(context, UiKit.color(context, R.color.bar), 12f)
+            minHeight = UiKit.dp(context, 36f)
+        }
+        val batchTools = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(batchSelectAllBtn)
+            addView(batchCountTv)
+            addView(batchMoveBtn)
+            addView(batchStarBtn)
+            addView(batchDeleteBtn)
+            addView(batchRestoreBtn)
+            addView(batchPermDeleteBtn)
+        }
+        batchBar.addView(HorizontalScrollView(this).apply {
             isFillViewport = true
-            isHorizontalScrollBarEnabled = false
-            addView(batchBar)
-        })
+            addView(batchTools)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        batchBar.addView(batchDoneBtn)
+        mainPane.addView(batchBar)
 
-        // Recycle Bin Notice Banner (dark-mode aware)
         val night = UiKit.isNightMode(this)
         trashBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -709,16 +759,22 @@ class LibraryActivity : AppearanceActivity() {
         trashBanner.addView(trashEmptyBtn)
         mainPane.addView(trashBanner)
 
-        // Document Grid + Empty State
         val body = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        gridLayoutManager = GridLayoutManager(this, calcSpans())
-        rv = RecyclerView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        gridLayoutManager = GridLayoutManager(this, 1)
+        rv = object : RecyclerView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val spans = calcSpans(MeasureSpec.getSize(widthMeasureSpec))
+                if (gridLayoutManager.spanCount != spans) gridLayoutManager.spanCount = spans
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                topMargin = UiKit.dp(this@LibraryActivity, 10f)
+            }
             layoutManager = gridLayoutManager
-            setPadding(UiKit.dp(this@LibraryActivity, 12f), UiKit.dp(this@LibraryActivity, 10f), UiKit.dp(this@LibraryActivity, 12f), UiKit.dp(this@LibraryActivity, 28f))
-            clipToPadding = false
+            setPadding(UiKit.dp(this@LibraryActivity, 12f), 0, UiKit.dp(this@LibraryActivity, 12f), 0)
         }
         adapter = ShelfAdapter()
         rv.adapter = adapter
@@ -752,8 +808,25 @@ class LibraryActivity : AppearanceActivity() {
         outer.isFocusableInTouchMode = true
         outer.requestFocus()
         outer.addView(mainPane)
+        val surface = if (theme != null) {
+            topBar.setBackgroundColor(Color.TRANSPARENT)
+            actions.setBackgroundColor(Color.TRANSPARENT)
+            gardenHome(this, theme, outer, mainPane, sidebar, navigation) { action ->
+                when (action) {
+                    1 -> {
+                        val latest = Repo.all().filter { it.onShelf && it.type == EntryType.NOTEBOOK }
+                            .maxByOrNull { it.modified }
+                        if (latest != null) openEntry(latest) else showCreateNotebookDialog()
+                    }
+                    2 -> showCreateNotebookDialog()
+                    3 -> Study.show(this, Study.Kind.REVIEW)
+                    4 -> ContentSearch.dialog(this, searchQuery)
+                }
+            }
+        } else outer
         UiKit.applySystemBarInsets(outer)
-        setContentView(outer)
+        setContentView(surface)
+        surface.post { surface.requestApplyInsets() }
         updateResponsiveLayout()
     }
 
@@ -762,7 +835,18 @@ class LibraryActivity : AppearanceActivity() {
         selectedIds.clear()
         if (preselectId != null) selectedIds.add(preselectId)
         updateBatchBarUi()
-        refreshShelf()
+        updateSelection()
+    }
+
+    private fun cancelSelection() {
+        exitSelectMode(refresh = false)
+        updateSelection()
+    }
+
+    private fun updateSelection() {
+        actions.visibility = if (selectMode) View.GONE else View.VISIBLE
+        trashBanner.visibility = if (!selectMode && activeTab == NavTab.TRASH && searchQuery.isEmpty()) View.VISIBLE else View.GONE
+        adapter.notifyItemRangeChanged(0, adapter.itemCount, ShelfUpdate.SELECTION)
     }
 
     private fun exitSelectMode(refresh: Boolean = true) {
@@ -773,7 +857,7 @@ class LibraryActivity : AppearanceActivity() {
     }
 
     private fun updateBatchBarUi() {
-        val inTrash = activeTab == NavTab.TRASH
+        val inTrash = activeTab == NavTab.TRASH && searchQuery.isEmpty()
         batchBar.visibility = if (selectMode) View.VISIBLE else View.GONE
         if (!selectMode) return
         val allSel = selectedIds.size == currentVisibleItems.size && currentVisibleItems.isNotEmpty()
@@ -791,14 +875,23 @@ class LibraryActivity : AppearanceActivity() {
         }
     }
 
-    private lateinit var logo: GradientDrawable
     override fun refreshColors() {
-        logo.colors = intArrayOf(Palette.current[R.color.brand], Palette.current[R.color.brand_dark])
+        if (shelfTheme != Themes.current) {
+            val scroll = gridLayoutManager.onSaveInstanceState()
+            clearCovers()
+            pendingSnippets.clear()
+            navViews.clear()
+            buildUi()
+            if (searchQuery.isNotEmpty()) searchEt.setText(searchQuery)
+            gridLayoutManager.onRestoreInstanceState(scroll)
+            updateBatchBarUi()
+        }
         refreshShelf()
     }
 
     internal fun refreshStudyShelf() = refreshShelf()
     private var childrenByParent = emptyMap<String?,List<LibEntry>>()
+    private var indexingShelf = false
     private var searchGeneration = -1L
     private var searchTitle: TextView? = null
 
@@ -811,12 +904,24 @@ class LibraryActivity : AppearanceActivity() {
             NavTab.MARKDOWN -> actions.primary("新建 Markdown", ::showCreateMarkdownDialog)
             else -> actions.primary("新建笔记", ::showCreateNotebookDialog)
         }
-        actions.state(activeTab == NavTab.TRASH, selectMode, isListMode, sortBy.label.takeUnless { fixedRecent })
-        gridLayoutManager.spanCount = if (isListMode) 1 else calcSpans()
+        actions.state(activeTab == NavTab.TRASH && searchQuery.isEmpty(), selectMode, isListMode, sortBy.label.takeUnless { fixedRecent })
+        if (rv.width > 0) gridLayoutManager.spanCount = calcSpans(rv.width)
 
-        // Update sidebar active states & counts
-        // One grouping per refresh, shared by the tree, grid and list rows.
-        val entries = Repo.all()
+        val all = Repo.all()
+        val entries = all.filter { it.onShelf }
+        if (!indexingShelf && all.any { it.wrongBook == null }) {
+            indexingShelf = true
+            App.bg {
+                try {
+                    Repo.indexShelf(all.filter { it.wrongBook == null })
+                } finally {
+                    App.ui {
+                        indexingShelf = false
+                        if (!isFinishing && !isDestroyed) refreshShelf()
+                    }
+                }
+            }
+        }
         childrenByParent = entries.groupBy { it.parentId }
         val typeCounts = entries.groupingBy { it.type }.eachCount()
         val pdfs = Repo.pdfNotebooks()
@@ -841,7 +946,8 @@ class LibraryActivity : AppearanceActivity() {
                 active -> UiKit.color(this, R.color.brand)
                 else -> UiKit.color(this, R.color.icon)
             }
-            (iv as ImageView).imageTintList = ColorStateList.valueOf(
+            val key = when (tab) { NavTab.ALL -> "all"; NavTab.STARRED -> "star"; NavTab.RECENT -> "recent"; else -> "" }
+            (iv as ImageView).imageTintList = if (Themes.current?.assets?.containsKey(key) == true) null else ColorStateList.valueOf(
                 if (tab == NavTab.STARRED && active) 0xFFF59E0B.toInt() else tint
             )
             (tv as TextView).apply {
@@ -852,7 +958,6 @@ class LibraryActivity : AppearanceActivity() {
             countTv.text = if (c > 0) "$c" else ""
         }
 
-        // Sidebar nested folders tree (with custom folder colors & long-press management!)
         sidebarFolderList.removeAllViews()
         if (childrenByParent[null].orEmpty().none { it.type == EntryType.FOLDER }) {
             sidebarFolderList.addView(TextView(this).apply {
@@ -882,6 +987,7 @@ class LibraryActivity : AppearanceActivity() {
                     row.addView(ImageView(this).apply {
                         setImageResource(R.drawable.ic_folder)
                         imageTintList = ColorStateList.valueOf(f.color)
+                        studioIcon("folder")
                         layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@LibraryActivity, 17f), UiKit.dp(this@LibraryActivity, 17f)).apply {
                             marginEnd = UiKit.dp(this@LibraryActivity, 8f)
                         }
@@ -908,10 +1014,9 @@ class LibraryActivity : AppearanceActivity() {
             addFolderRows(null, 0)
         }
 
-        // Breadcrumbs and trash controls
         breadcrumbBox.removeAllViews()
         backBtn.visibility = if (currentFolderId != null && searchQuery.isEmpty() && activeTab != NavTab.TRASH) View.VISIBLE else View.GONE
-        trashBanner.visibility = if (!selectMode && activeTab == NavTab.TRASH) View.VISIBLE else View.GONE
+        trashBanner.visibility = if (!selectMode && activeTab == NavTab.TRASH && searchQuery.isEmpty()) View.VISIBLE else View.GONE
         trashEmptyBtn.visibility = if (trashCnt > 0) View.VISIBLE else View.GONE
 
         if (searchQuery.isNotEmpty()) {
@@ -953,7 +1058,6 @@ class LibraryActivity : AppearanceActivity() {
             trail.forEachIndexed { idx, e -> addCrumb(e.name, e.id, idx == trail.lastIndex) }
         }
 
-        // Data query
         val raw = when {
             searchQuery.isNotEmpty() -> entries.filter { it.name.contains(searchQuery, ignoreCase = true) }
             activeTab == NavTab.TRASH -> trash
@@ -994,21 +1098,21 @@ class LibraryActivity : AppearanceActivity() {
                         adapter.submit(resorted)
                     } else if (isListMode) {
                         currentVisibleItems.forEachIndexed { index, entry ->
-                            if (entry.id in computed) adapter.notifyItemChanged(index, Unit)
+                            if (entry.id in computed) adapter.notifyItemChanged(index, ShelfUpdate.SIZE)
                         }
                     }
                 }
             }
         }
 
-        // Empty state
         if (sorted.isEmpty()) {
             emptyBox.visibility = View.VISIBLE
             when {
+                indexingShelf && activeTab != NavTab.TRASH -> { emptyTitle.text = "正在整理书架…"; emptySub.text = "" }
                 searchQuery.isNotEmpty() -> { emptyTitle.text = "没有找到匹配项"; emptySub.text = "试试换一个关键词" }
                 activeTab == NavTab.TRASH -> { emptyTitle.text = "回收站是空的"; emptySub.text = "删除的笔记或文件夹会先暂存在这里，防止误删" }
                 activeTab == NavTab.STARRED -> { emptyTitle.text = "还没有星标收藏"; emptySub.text = "点击文档卡片右上角的星星即可快速收藏" }
-                activeTab == NavTab.PDF -> { emptyTitle.text = "还没有导入的文档"; emptySub.text = "点击上方「导入」可导入 PDF / Word(.docx) / PPT(.pptx)" }
+                activeTab == NavTab.PDF -> { emptyTitle.text = "还没有导入的文档"; emptySub.text = "点击上方「导入」可导入 PDF / Word (.doc、.docx) / PPT (.pptx)" }
                 activeTab == NavTab.XMIND -> { emptyTitle.text = "还没有思维导图"; emptySub.text = "点新建旁的下箭头选择「思维导图」，或导入 .xmind 文件" }
                 activeTab == NavTab.MARKDOWN -> { emptyTitle.text = "还没有 Markdown 文档"; emptySub.text = "可从本地导入 .md 文件或直接新建" }
                 else -> { emptyTitle.text = "这里还是空的"; emptySub.text = "点「新建笔记」开始书写，或导入文档" }
@@ -1030,7 +1134,7 @@ class LibraryActivity : AppearanceActivity() {
                 raw.sortedWith(compareBy<LibEntry> { it.type != EntryType.FOLDER }.thenByDescending { it.modified })
             }
             SortBy.NAME -> raw.sortedWith(compareBy<LibEntry> { it.type != EntryType.FOLDER }.thenBy { it.name.lowercase() })
-            SortBy.TYPE -> raw.sortedWith(compareBy<LibEntry> { it.type.ordinal }.thenByDescending { if (inTrash) it.deletedAt else it.modified })
+            SortBy.TYPE -> DocumentPicker.sortByType(raw, shelf = true)
             SortBy.SIZE -> raw.sortedWith(compareBy<LibEntry> { it.type != EntryType.FOLDER }.thenByDescending { sizeCache[it.id] ?: 0L })
         }
     }
@@ -1061,10 +1165,10 @@ class LibraryActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= Shelf Adapter (Grid & List)
 
     private fun coverInk(entry: LibEntry): Int =
-        if (Color.alpha(entry.color) == 0) UiKit.color(this, R.color.brand_dark) else entry.color
+        if (Themes.current?.covers == true) Palette.current[R.color.brand]
+        else if (Color.alpha(entry.color) == 0) UiKit.color(this, R.color.brand_dark) else entry.color
 
     private inner class ShelfAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private val items = ArrayList<LibEntry>()
@@ -1072,8 +1176,6 @@ class LibraryActivity : AppearanceActivity() {
         private val VIEW_LIST = 1
 
         fun submit(list: List<LibEntry>, refining: Boolean = false) {
-            // While the same search is being refined the entry objects, mode
-            // and library generation are unchanged. Keep matching covers bound.
             if (refining) {
                 val common = minOf(items.size, list.size)
                 var first = 0
@@ -1164,7 +1266,7 @@ class LibraryActivity : AppearanceActivity() {
                 val iconIv = ImageView(ctx).apply {
                     layoutParams = FrameLayout.LayoutParams(UiKit.dp(ctx, 24f), UiKit.dp(ctx, 24f), Gravity.CENTER)
                 }
-                iconBox.addView(thumb); iconBox.addView(iconIv); iconBox.addView(spine)
+                iconBox.addView(DocumentViewport(thumb, null)); iconBox.addView(iconIv); iconBox.addView(spine)
 
                 val mid = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
@@ -1196,6 +1298,7 @@ class LibraryActivity : AppearanceActivity() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setTextColor(UiKit.color(ctx, R.color.icon_dim))
                     isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
                     setPadding(0, UiKit.dp(ctx, 3f), 0, 0)
                 }
                 mid.addView(topRow); mid.addView(sub)
@@ -1209,24 +1312,33 @@ class LibraryActivity : AppearanceActivity() {
 
             val root = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(UiKit.dp(ctx, 14f), UiKit.dp(ctx, 8f), UiKit.dp(ctx, 14f), UiKit.dp(ctx, 12f))
+                gravity = Gravity.CENTER_HORIZONTAL
+                val gap = UiKit.dp(ctx, 6f)
+                setPadding(gap, UiKit.dp(ctx, 8f), gap, UiKit.dp(ctx, 8f))
             }
-            val card = FrameLayout(ctx).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(ctx, 194f))
+            val coverHeight = UiKit.dp(ctx, 152f)
+            val card = object : FrameLayout(ctx) {
+                private val maxWidth = UiKit.dp(ctx, 116f)
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val w = minOf(maxWidth, MeasureSpec.getSize(widthMeasureSpec))
+                    super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), heightMeasureSpec)
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, coverHeight)
                 elevation = UiKit.dpF(ctx, 1.5f)
                 clipToOutline = true
                 outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
             }
             val thumb = ImageView(ctx).apply {
                 layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                scaleType = ImageView.ScaleType.CENTER_CROP
+                scaleType = ImageView.ScaleType.FIT_CENTER
             }
             val spine = View(ctx).apply {
-                layoutParams = FrameLayout.LayoutParams(UiKit.dp(ctx, 12f), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
+                layoutParams = FrameLayout.LayoutParams(UiKit.dp(ctx, 8f), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
             }
             val spineSheen = View(ctx).apply {
                 layoutParams = FrameLayout.LayoutParams(UiKit.dp(ctx, 1.5f), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START).apply {
-                    marginStart = UiKit.dp(ctx, 12f)
+                    marginStart = UiKit.dp(ctx, 8f)
                 }
                 setBackgroundColor(0x28000000)
             }
@@ -1235,14 +1347,19 @@ class LibraryActivity : AppearanceActivity() {
                 setBackgroundColor(0xFF0F9D8A.toInt())
             }
             val centerIcon = ImageView(ctx).apply {
-                layoutParams = FrameLayout.LayoutParams(UiKit.dp(ctx, 48f), UiKit.dp(ctx, 48f), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(UiKit.dp(ctx, 34f), UiKit.dp(ctx, 34f), Gravity.CENTER)
             }
             val mdSnippet = TextView(ctx).apply {
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                setPadding(UiKit.dp(ctx, 14f), UiKit.dp(ctx, 20f), UiKit.dp(ctx, 14f), UiKit.dp(ctx, 14f))
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    topMargin = UiKit.dp(ctx, 45f)
+                    bottomMargin = UiKit.dp(ctx, 12f)
+                }
+                setPadding(UiKit.dp(ctx, 14f), 0, UiKit.dp(ctx, 14f), 0)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setLineSpacing(0f, 1.35f)
-                maxLines = 9
+                includeFontPadding = false
+                setLineSpacing(0f, 1.18f)
+                breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
+                maxLines = ((coverHeight - UiKit.dp(ctx, 58f)) / maxOf(lineHeight, (textSize * 1.8f).toInt(), 1)).coerceIn(1, 8)
                 ellipsize = TextUtils.TruncateAt.END
             }
             val badge = TextView(ctx).apply {
@@ -1268,15 +1385,15 @@ class LibraryActivity : AppearanceActivity() {
             }
             val selectCheck = ImageView(ctx).apply {
                 val sz = UiKit.dp(ctx, 26f)
-                layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.TOP or Gravity.START).apply {
-                    topMargin = UiKit.dp(ctx, 8f); marginStart = UiKit.dp(ctx, 10f)
+                layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.TOP or Gravity.END).apply {
+                    topMargin = UiKit.dp(ctx, 10f); marginEnd = UiKit.dp(ctx, 10f)
                 }
                 setPadding(UiKit.dp(ctx, 4.5f), UiKit.dp(ctx, 4.5f), UiKit.dp(ctx, 4.5f), UiKit.dp(ctx, 4.5f))
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 elevation = UiKit.dpF(ctx, 2f)
                 visibility = View.GONE
             }
-            card.addView(thumb)
+            card.addView(DocumentViewport(thumb, null))
             card.addView(mdSnippet)
             card.addView(mdHeaderBar)
             card.addView(centerIcon)
@@ -1286,41 +1403,47 @@ class LibraryActivity : AppearanceActivity() {
             card.addView(starBtn)
             card.addView(selectCheck)
 
-            val footer = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = UiKit.dp(ctx, 8f)
+            val footer = object : LinearLayout(ctx) {
+                private val maxWidth = UiKit.dp(ctx, 146f)
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val w = minOf(maxWidth, MeasureSpec.getSize(widthMeasureSpec))
+                    super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), heightMeasureSpec)
                 }
-            }
-            val textCol = LinearLayout(ctx).apply {
+            }.apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(0, UiKit.dp(ctx, 4f), 0, 0)
+                setOnClickListener { card.performClick() }
+                setOnLongClickListener { card.performLongClick() }
             }
+            val titleRow = LinearLayout(ctx).apply { gravity = Gravity.CENTER_VERTICAL }
             val title = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setTextColor(UiKit.color(ctx, R.color.icon))
                 paint.isFakeBoldText = true
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
             }
             val sub = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(UiKit.color(ctx, R.color.icon_dim))
-                isSingleLine = true
-                setPadding(0, UiKit.dp(ctx, 1.5f), 0, 0)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+                setPadding(0, UiKit.dp(ctx, 1f), 0, 0)
             }
-            textCol.addView(title); textCol.addView(sub)
-            val more = UiKit.iconBtn(ctx, R.drawable.ic_more, "更多操作", sizeDp = 30f, padDp = 4f) {}
-            footer.addView(textCol); footer.addView(more)
-
+            val more = UiKit.iconBtn(ctx, R.drawable.ic_more, "更多操作", sizeDp = 30f, padDp = 5f) {}
+            titleRow.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+            titleRow.addView(more)
+            footer.addView(titleRow, -1, -2)
+            footer.addView(sub, -1, -2)
             root.addView(card)
-            root.addView(footer)
+            root.addView(footer, -1, -2)
             return EntryVH(root, card, spine, spineSheen, thumb, centerIcon, mdHeaderBar, mdSnippet, badge, starBtn, selectCheck, title, sub, more)
         }
 
         private fun bookCardDrawable(fill: Int, stroke: Int, strokeDp: Float = 1f): GradientDrawable {
-            val rBig = UiKit.dpF(this@LibraryActivity, 13f)
+            val rBig = UiKit.dpF(this@LibraryActivity, Themes.current?.radius?.times(.65f) ?: 13f)
             val rSmall = UiKit.dpF(this@LibraryActivity, 4f)
             return GradientDrawable().apply {
                 setColor(fill)
@@ -1343,66 +1466,168 @@ class LibraryActivity : AppearanceActivity() {
             }
         }
 
-        private fun loadCoverInto(thumb: ImageView, entry: LibEntry) {
-            val coverFile = Repo.coverFile(entry.id)
-            val key = "${entry.id}_${coverFile.lastModified()}"
+        private fun resetCover(thumb: ImageView) {
+            pendingCovers.remove(thumb)?.cancel(false)
+            thumb.tag = null
+            thumb.setImageDrawable(null)
+            thumb.visibility = View.GONE
+        }
+
+        override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+            when (holder) {
+                is ListVH -> resetCover(holder.thumb)
+                is EntryVH -> {
+                    resetCover(holder.thumb)
+                    holder.mdSnippet.tag = null
+                }
+            }
+            super.onViewRecycled(holder)
+        }
+
+        private fun loadCoverInto(thumb: ImageView, entry: LibEntry, ready: () -> Unit) {
+            val key = "${entry.id}_${entry.modified}"
             thumb.tag = key
-            val cached = coverCache.get(key)
-            if (cached != null && !cached.isRecycled) {
-                thumb.setImageBitmap(cached)
-            } else {
-                thumb.setImageDrawable(null)
-                // Rebinding a card while decoding only changes the delivery target.
-                if (pendingCovers.put(key, thumb) != null) return
-                App.bg {
-                    val bmp = try { BitmapFactory.decodeFile(coverFile.absolutePath) } catch (_: Exception) { null }
-                    App.ui {
-                        val target = pendingCovers.remove(key)
-                        if (bmp == null) return@ui
-                        if (isFinishing || isDestroyed) { bmp.recycle(); return@ui }
-                        coverCache.put(key, bmp)
-                        if (target?.tag == key) target.setImageBitmap(bmp)
+            fun display(bmp: Bitmap) {
+                thumb.setImageBitmap(bmp)
+                thumb.visibility = View.VISIBLE
+                ready()
+            }
+            val theme = Themes.current
+            val useTheme = theme != null && theme.covers && entry.type == EntryType.NOTEBOOK
+            (thumb.parent as DocumentViewport).turns = if (useTheme) 0 else DocumentRotation.read(entry.id)
+            if (theme != null && useTheme) {
+                ThemeFiles.image(theme, "cover", 960) {
+                    if (thumb.tag === key && !isDestroyed) {
+                        thumb.setImageDrawable(StudioCover(it, theme, entry.name, entry.name.hashCode()))
+                        thumb.visibility = View.VISIBLE
+                        ready()
                     }
+                }
+                return
+            }
+            coverCache.get(key)?.let { display(it); return }
+            pendingCovers[thumb] = App.io.submit {
+                val bmp = try {
+                    if (entry.type == EntryType.XMIND) {
+                        val map = Repo.xmindFile(entry.id).inputStream().use(XMindParser::readMap)
+                        map.sheets.getOrNull(map.activeIndex)?.let { XMindView.coverPreview(it) }
+                    } else {
+                        val file = Repo.coverFile(entry.id)
+                        val saved = if (file.isFile) BitmapFactory.decodeFile(file.absolutePath) else null
+                        saved ?: Repo.coverSource(entry.id)?.let { (page, pdf) ->
+                            Exporter.renderCover(page, Repo.notebookDir(entry.id), pdf)
+                        }
+                    }
+                } catch (_: Exception) { null }
+                catch (_: OutOfMemoryError) { null }
+                App.ui {
+                    if (thumb.tag !== key || isFinishing || isDestroyed) {
+                        bmp?.recycle()
+                        return@ui
+                    }
+                    pendingCovers.remove(thumb)
+                    if (bmp == null) return@ui
+                    coverCache.put(key, bmp)
+                    display(bmp)
                 }
             }
         }
 
         private fun toggleSelect(entry: LibEntry, holder: RecyclerView.ViewHolder) {
+            val index = holder.bindingAdapterPosition
+            if (items.getOrNull(index) !== entry) return
             if (!selectedIds.add(entry.id)) selectedIds.remove(entry.id)
             updateBatchBarUi()
-            val index = holder.bindingAdapterPosition
-            if (index != RecyclerView.NO_POSITION) notifyItemChanged(index, Unit)
+            notifyItemChanged(index, ShelfUpdate.SELECTION)
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isEmpty() || payloads.any { it !is ShelfUpdate }) {
+                onBindViewHolder(holder, position)
+                return
+            }
+            val entry = items[position]
+            if (ShelfUpdate.SELECTION in payloads) bindSelection(holder, entry)
+            if (ShelfUpdate.SIZE in payloads && holder is ListVH) holder.sub.text = listSubtitle(entry)
+        }
+
+        private fun bindSelection(holder: RecyclerView.ViewHolder, entry: LibEntry) {
+            val ctx = this@LibraryActivity
+            val selected = selectMode && entry.id in selectedIds
+            val star = if (selectMode || entry.isTrashed) View.GONE else View.VISIBLE
+            val more = if (selectMode) View.GONE else View.VISIBLE
+            val accent = UiKit.color(ctx, R.color.brand)
+            when (holder) {
+                is ListVH -> {
+                    holder.rowCard.isSelected = selected
+                    holder.rowCard.background = UiKit.rippleRound(
+                        ctx, UiKit.color(ctx, if (selected) R.color.tool_sel else R.color.bar), 12f,
+                        if (selected) accent else UiKit.color(ctx, R.color.bar_line), if (selected) 1.6f else 1f
+                    )
+                    bindSelectIndicator(holder.selectCheck, selected)
+                    holder.starBtn.visibility = star
+                    holder.more.visibility = more
+                }
+                is EntryVH -> {
+                    holder.card.isSelected = selected
+                    val tint = (accent and 0xffffff) or 0x16000000
+                    holder.card.foreground = when {
+                        !selected -> null
+                        entry.type == EntryType.NOTEBOOK -> bookCardDrawable(tint, accent, 2f)
+                        else -> UiKit.roundBg(tint, UiKit.dpF(ctx, 13f), accent, UiKit.dp(ctx, 2f))
+                    }
+                    bindSelectIndicator(holder.selectCheck, selected)
+                    holder.starBtn.visibility = star
+                    holder.more.visibility = more
+                }
+            }
+        }
+
+        private fun notebookLabel(origin: String) = when (origin) {
+            "DOC", "DOCX" -> "Word 批注"
+            "PPTX" -> "PPT 批注"
+            "PDF" -> "PDF 批注"
+            "XMIND" -> "导图批注"
+            "INF" -> "无限画布"
+            else -> "手写笔记"
+        }
+
+        private fun listSubtitle(entry: LibEntry): String {
+            val size = sizeCache[entry.id]?.let { Repo.formatBytes(it) } ?: "…"
+            val time = if (entry.isTrashed) "删除于 ${dateFmt.format(Date(entry.deletedAt))}" else dateFmt.format(Date(entry.modified))
+            val kind = when (entry.type) {
+                EntryType.FOLDER -> {
+                    val count = if (entry.isTrashed) Repo.trashedChildrenCount(entry.id) else childrenByParent[entry.id].orEmpty().size
+                    "文件夹 · $count 项"
+                }
+                EntryType.NOTEBOOK -> notebookLabel(Repo.notebookOrigin(entry.id))
+                EntryType.MARKDOWN -> "Markdown"
+                EntryType.XMIND -> "XMind 思维导图"
+            }
+            return "$kind · $size · $time"
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val ctx = this@LibraryActivity
             val entry = items[position]
-            val selected = entry.id in selectedIds
-            val inTrash = activeTab == NavTab.TRASH || entry.isTrashed
+            bindSelection(holder, entry)
+            val inTrash = entry.isTrashed
+            holder.itemView.foreground = if (entry.id == locatedId) {
+                val brand = UiKit.color(ctx, R.color.brand)
+                UiKit.roundBg((brand and 0xffffff) or 0x18000000, UiKit.dpF(ctx, 14f), brand, UiKit.dp(ctx, 2f))
+            } else null
 
             if (holder is ListVH) {
                 holder.title.text = entry.name
-                holder.rowCard.background = UiKit.rippleRound(
-                    ctx,
-                    if (selected) UiKit.color(ctx, R.color.tool_sel) else UiKit.color(ctx, R.color.bar),
-                    12f,
-                    if (selected) UiKit.color(ctx, R.color.brand) else UiKit.color(ctx, R.color.bar_line),
-                    if (selected) 1.6f else 1f,
-                )
-                bindSelectIndicator(holder.selectCheck, selected)
-                holder.thumb.tag = null
-                holder.thumb.visibility = View.GONE
+                resetCover(holder.thumb)
                 holder.spine.visibility = View.GONE
                 holder.iconIv.visibility = View.GONE
                 holder.badge.visibility = View.GONE
 
-                val sizeText = sizeCache[entry.id]?.let { Repo.formatBytes(it) } ?: "…"
-                val timeStr = if (inTrash) "删除于 ${dateFmt.format(Date(entry.deletedAt))}" else dateFmt.format(Date(entry.modified))
+                holder.sub.text = listSubtitle(entry)
 
                 when (entry.type) {
                     EntryType.FOLDER -> {
-                        val cnt = if (inTrash) Repo.trashedChildrenCount(entry.id) else childrenByParent[entry.id].orEmpty().size
-                        holder.sub.text = "文件夹 · $cnt 项 · $sizeText · $timeStr"
                         holder.iconBox.background = UiKit.roundBg(UiKit.color(ctx, R.color.sidebar), UiKit.dpF(ctx, 10f), UiKit.color(ctx, R.color.bar_line), UiKit.dp(ctx, 1f))
                         holder.iconIv.visibility = View.VISIBLE
                         holder.iconIv.setImageResource(R.drawable.ic_folder)
@@ -1410,36 +1635,27 @@ class LibraryActivity : AppearanceActivity() {
                     }
                     EntryType.NOTEBOOK -> {
                         val origin = Repo.notebookOrigin(entry.id)
-                        val kindLabel = when (origin) {
-                            "DOCX" -> "Word 批注"; "PPTX" -> "PPT 批注"; "PDF" -> "PDF 批注"
-                            "XMIND" -> "导图批注"; "INF" -> "无限画布"; else -> "手写笔记"
-                        }
-                        holder.sub.text = "$kindLabel · $sizeText · $timeStr"
                         holder.spine.visibility = View.VISIBLE
                         holder.spine.setBackgroundColor(entry.color)
-                        val coverFile = Repo.coverFile(entry.id)
-                        if (coverFile.exists()) {
+                        holder.iconBox.background = UiKit.roundBg(coverInk(entry), UiKit.dpF(ctx, 8f))
+                        holder.iconIv.visibility = View.VISIBLE
+                        holder.iconIv.setImageResource(R.drawable.ic_pen)
+                        holder.iconIv.imageTintList = ColorStateList.valueOf(0xDDFFFFFF.toInt())
+                        loadCoverInto(holder.thumb, entry) {
                             holder.iconBox.background = UiKit.roundBg(Color.WHITE, UiKit.dpF(ctx, 8f), UiKit.color(ctx, R.color.bar_line), UiKit.dp(ctx, 1f))
-                            holder.thumb.visibility = View.VISIBLE
-                            loadCoverInto(holder.thumb, entry)
-                        } else {
-                            holder.iconBox.background = UiKit.roundBg(coverInk(entry), UiKit.dpF(ctx, 8f))
-                            holder.iconIv.visibility = View.VISIBLE
-                            holder.iconIv.setImageResource(R.drawable.ic_pen)
-                            holder.iconIv.imageTintList = ColorStateList.valueOf(0xDDFFFFFF.toInt())
+                            holder.iconIv.visibility = View.GONE
                         }
                         if (origin.isNotEmpty()) {
                             holder.badge.visibility = View.VISIBLE
                             holder.badge.text = if (origin == "INF") "∞ 画布" else origin
                             val badgeColor = when (origin) {
-                                "DOCX" -> 0xFF2B579A.toInt(); "PPTX" -> 0xFFD24726.toInt()
+                                "DOC", "DOCX" -> 0xFF2B579A.toInt(); "PPTX" -> 0xFFD24726.toInt()
                                 "INF", "XMIND" -> 0xFF7C3AED.toInt(); else -> 0xFFE0563B.toInt()
                             }
                             holder.badge.background = UiKit.roundBg(badgeColor, UiKit.dpF(ctx, 6f))
                         }
                     }
                     EntryType.MARKDOWN -> {
-                        holder.sub.text = "Markdown · $sizeText · $timeStr"
                         holder.iconBox.background = UiKit.roundBg(0x240F9D8A, UiKit.dpF(ctx, 10f))
                         holder.iconIv.visibility = View.VISIBLE
                         holder.iconIv.setImageResource(R.drawable.ic_doc)
@@ -1449,7 +1665,6 @@ class LibraryActivity : AppearanceActivity() {
                         holder.badge.background = UiKit.roundBg(0xFF0F9D8A.toInt(), UiKit.dpF(ctx, 6f))
                     }
                     EntryType.XMIND -> {
-                        holder.sub.text = "XMind 思维导图 · $sizeText · $timeStr"
                         holder.iconBox.background = UiKit.roundBg(0x247C3AED, UiKit.dpF(ctx, 10f))
                         holder.iconIv.visibility = View.VISIBLE
                         holder.iconIv.setImageResource(R.drawable.ic_grid)
@@ -1460,12 +1675,10 @@ class LibraryActivity : AppearanceActivity() {
                     }
                 }
 
-                holder.starBtn.visibility = if (!selectMode && !inTrash) View.VISIBLE else View.GONE
                 holder.starBtn.setImageResource(if (entry.starred) R.drawable.ic_star_filled else R.drawable.ic_star)
                 holder.starBtn.imageTintList = ColorStateList.valueOf(if (entry.starred) 0xFFF59E0B.toInt() else 0xFF94A3B8.toInt())
                 holder.starBtn.setOnClickListener { Repo.toggleStar(entry.id); refreshShelf() }
 
-                holder.more.visibility = if (selectMode) View.GONE else View.VISIBLE
                 holder.more.setOnClickListener { showEntryMenu(entry, it) }
 
                 holder.rowCard.setOnClickListener {
@@ -1482,29 +1695,31 @@ class LibraryActivity : AppearanceActivity() {
 
             val h = holder as EntryVH
             h.title.text = entry.name
+            Themes.current?.let { h.title.typeface = it.typeface; h.card.elevation = UiKit.dpF(ctx, it.shadow.toFloat()) }
 
-            h.thumb.tag = null
+            resetCover(h.thumb)
             h.mdSnippet.tag = null
-            h.thumb.visibility = View.GONE
             h.spine.visibility = View.GONE
             h.spineSheen.visibility = View.GONE
             h.mdHeaderBar.visibility = View.GONE
             h.centerIcon.visibility = View.GONE
             h.mdSnippet.visibility = View.GONE
             h.badge.visibility = View.GONE
+            val badgeLayout = h.badge.layoutParams as FrameLayout.LayoutParams
+            val markdown = entry.type == EntryType.MARKDOWN
+            badgeLayout.gravity = Gravity.START or if (markdown) Gravity.TOP else Gravity.BOTTOM
+            badgeLayout.marginStart = UiKit.dp(ctx, if (markdown) 14f else 18f)
+            badgeLayout.topMargin = if (markdown) UiKit.dp(ctx, 14f) else 0
 
-            bindSelectIndicator(h.selectCheck, selected)
-            h.starBtn.visibility = if (!selectMode && !inTrash) View.VISIBLE else View.GONE
             h.starBtn.setImageResource(if (entry.starred) R.drawable.ic_star_filled else R.drawable.ic_star)
             h.starBtn.imageTintList = ColorStateList.valueOf(if (entry.starred) 0xFFF59E0B.toInt() else 0xFF94A3B8.toInt())
             h.starBtn.setOnClickListener {
                 Repo.toggleStar(entry.id)
                 refreshShelf()
             }
-            h.more.visibility = if (selectMode) View.GONE else View.VISIBLE
 
-            val strokeColor = if (selected) UiKit.color(ctx, R.color.brand) else UiKit.color(ctx, R.color.bar_line)
-            val strokeW = if (selected) 2.2f else 1f
+            val strokeColor = UiKit.color(ctx, R.color.bar_line)
+            val strokeW = 1f
             val timeStr = if (inTrash) "删除于 ${dateFmt.format(Date(entry.deletedAt))}" else dateFmt.format(Date(entry.modified))
 
             when (entry.type) {
@@ -1519,35 +1734,24 @@ class LibraryActivity : AppearanceActivity() {
                 }
                 EntryType.NOTEBOOK -> {
                     val origin = Repo.notebookOrigin(entry.id)
-                    val kindLabel = when (origin) {
-                        "DOCX" -> "Word 批注 · "
-                        "PPTX" -> "PPT 批注 · "
-                        "PDF" -> "PDF 批注 · "
-                        "XMIND" -> "导图批注 · "
-                        "INF" -> "无限画布 · "
-                        else -> "手写笔记 · "
-                    }
-                    h.sub.text = kindLabel + timeStr
+                    h.sub.text = "${notebookLabel(origin)} · $timeStr"
                     h.spine.visibility = View.VISIBLE
                     h.spineSheen.visibility = View.VISIBLE
-                    h.spine.setBackgroundColor(entry.color)
+                    h.spine.setBackgroundColor(coverInk(entry))
 
-                    val coverFile = Repo.coverFile(entry.id)
-                    if (coverFile.exists()) {
+                    h.card.background = bookCardDrawable(coverInk(entry), 0)
+                    h.centerIcon.visibility = View.VISIBLE
+                    h.centerIcon.setImageResource(R.drawable.ic_pen)
+                    h.centerIcon.imageTintList = ColorStateList.valueOf(0xCCFFFFFF.toInt())
+                    loadCoverInto(h.thumb, entry) {
                         h.card.background = bookCardDrawable(Color.WHITE, strokeColor, strokeW)
-                        h.thumb.visibility = View.VISIBLE
-                        loadCoverInto(h.thumb, entry)
-                    } else {
-                        h.card.background = bookCardDrawable(coverInk(entry), if (selected) strokeColor else 0, strokeW)
-                        h.centerIcon.visibility = View.VISIBLE
-                        h.centerIcon.setImageResource(R.drawable.ic_pen)
-                        h.centerIcon.imageTintList = ColorStateList.valueOf(0xCCFFFFFF.toInt())
+                        h.centerIcon.visibility = View.GONE
                     }
                     if (origin.isNotEmpty()) {
                         h.badge.visibility = View.VISIBLE
                         h.badge.text = if (origin == "INF") "∞ 画布" else origin
                         val badgeColor = when (origin) {
-                            "DOCX" -> 0xFF2B579A.toInt()
+                            "DOC", "DOCX" -> 0xFF2B579A.toInt()
                             "PPTX" -> 0xFFD24726.toInt()
                             "INF", "XMIND" -> 0xFF7C3AED.toInt()
                             else -> 0xFFE0563B.toInt()
@@ -1568,18 +1772,17 @@ class LibraryActivity : AppearanceActivity() {
                     if (cachedSnip != null) {
                         h.mdSnippet.text = cachedSnip
                     } else {
-                        h.mdSnippet.text = "# ${entry.name}"
+                        h.mdSnippet.text = entry.name
                         if (pendingSnippets.put(snipKey, h.mdSnippet) == null) {
                             App.bg {
-                                // A paste or a data URI can be an entire document on one line.
                                 val preview = try {
                                     Repo.mdFile(entry.id).bufferedReader().use { reader ->
                                         val buf = CharArray(1024)
                                         val n = reader.read(buf).coerceAtLeast(0)
-                                        String(buf, 0, n).lineSequence().take(10).joinToString("\n")
+                                        ShelfMarkdown.preview(String(buf, 0, n))
                                     }
                                 } catch (_: Exception) { "" }
-                                val finalText = preview.ifBlank { "# ${entry.name}" }
+                                val finalText = preview.ifBlank { entry.name }
                                 App.ui {
                                     val target = pendingSnippets.remove(snipKey)
                                     if (isFinishing || isDestroyed) return@ui
@@ -1594,13 +1797,14 @@ class LibraryActivity : AppearanceActivity() {
                     h.badge.background = UiKit.roundBg(0xFF0F9D8A.toInt(), UiKit.dpF(ctx, 6f))
                 }
                 EntryType.XMIND -> {
-                    h.sub.text = "XMind 思维导图 · $timeStr"
+                    h.sub.text = "思维导图 · $timeStr"
                     h.card.background = UiKit.roundBg(UiKit.color(ctx, R.color.bar), UiKit.dpF(ctx, 13f), strokeColor, UiKit.dp(ctx, strokeW))
                     h.mdHeaderBar.visibility = View.VISIBLE
                     h.mdHeaderBar.setBackgroundColor(0xFF7C3AED.toInt())
                     h.centerIcon.visibility = View.VISIBLE
                     h.centerIcon.setImageResource(R.drawable.ic_map)
                     h.centerIcon.imageTintList = ColorStateList.valueOf(0xFF7C3AED.toInt())
+                    loadCoverInto(h.thumb, entry) { h.centerIcon.visibility = View.GONE }
                     h.badge.visibility = View.VISIBLE
                     h.badge.text = "XMIND"
                     h.badge.background = UiKit.roundBg(0xFF7C3AED.toInt(), UiKit.dpF(ctx, 6f))
@@ -1620,7 +1824,6 @@ class LibraryActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= Actions & Dialogs
 
     private fun openEntry(e: LibEntry) {
         when (e.type) {
@@ -1630,7 +1833,7 @@ class LibraryActivity : AppearanceActivity() {
                 if (searchQuery.isNotEmpty()) searchEt.setText("") else refreshShelf()
             }
             EntryType.NOTEBOOK -> {
-                startActivity(Intent(this, EditorActivity::class.java).putExtra(EditorActivity.EXTRA_NOTEBOOK_ID, e.id))
+                openNotebook.launch(Intent(this, EditorActivity::class.java).putExtra(EditorActivity.EXTRA_NOTEBOOK_ID, e.id))
             }
             EntryType.MARKDOWN -> {
                 startActivity(Intent(this, MarkdownActivity::class.java).putExtra(MarkdownActivity.EXTRA_ENTRY_ID, e.id))
@@ -1645,8 +1848,8 @@ class LibraryActivity : AppearanceActivity() {
         anchor.panel {
             section("导入文档")
             item("PDF", R.drawable.ic_pdf) { pickDoc.launch(arrayOf("application/pdf")) }
-            item("Word", R.drawable.ic_leaf, ".docx") {
-                pickDoc.launch(arrayOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "*/*"))
+            item("Word", R.drawable.ic_leaf, ".doc、.docx") {
+                pickDoc.launch(arrayOf("application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "*/*"))
             }
             item("PowerPoint", R.drawable.ic_tiles, ".pptx") {
                 pickDoc.launch(arrayOf("application/vnd.openxmlformats-officedocument.presentationml.presentation", "*/*"))
@@ -1670,7 +1873,7 @@ class LibraryActivity : AppearanceActivity() {
 
     private fun showEntryMenu(e: LibEntry, anchor: View, allowMultiSelect: Boolean = true) {
         anchor.panel {
-            if (e.isTrashed || activeTab == NavTab.TRASH) {
+            if (e.isTrashed) {
                 item("恢复到书架", R.drawable.ic_history) {
                     Repo.restoreFromTrash(listOf(e.id))
                     refreshShelf()
@@ -1680,6 +1883,8 @@ class LibraryActivity : AppearanceActivity() {
                 return@panel
             }
             section("整理")
+            if (searchQuery.isNotEmpty() || activeTab != NavTab.ALL)
+                item("打开所在文件夹", R.drawable.ic_folder) { locateEntry(e.id) }
             item(if (e.starred) "取消星标收藏" else "加入星标收藏", R.drawable.ic_star) { Repo.toggleStar(e.id); refreshShelf() }
             item("重命名", R.drawable.ic_pen) { promptRename(e) }
             item("移动到文件夹", R.drawable.ic_folder) { promptMoveMany(listOf(e.id)) }
@@ -1749,8 +1954,7 @@ class LibraryActivity : AppearanceActivity() {
 
     private fun showCreateNotebookDialog() {
         var coverColor = Repo.COVER_COLORS[0]
-        var tpl = Template.entries.getOrElse(Prefs.defaultTemplate) { Template.LINED }
-        var paperBg = Page.PAPER_WHITE
+        val paper = PaperSelector(this)
         var sizeIdx = 0
 
         val box = LinearLayout(this).apply {
@@ -1790,64 +1994,7 @@ class LibraryActivity : AppearanceActivity() {
         box.addView(coverRow)
 
         box.addView(section("纸张模板"))
-        val tplBtns = ArrayList<TextView>()
-        val infAllowed = setOf(Template.BLANK, Template.LINED, Template.GRID, Template.DOTTED)
-        fun styleTpls() {
-            val isInf = sizeIdx == 3
-            if (isInf && tpl !in infAllowed) tpl = Template.DOTTED
-            Template.entries.forEachIndexed { i, t ->
-                val enabled = !isInf || t in infAllowed
-                val sel = t == tpl
-                tplBtns[i].isEnabled = enabled
-                tplBtns[i].alpha = if (enabled) 1f else 0.32f
-                tplBtns[i].background = UiKit.rippleRound(this, if (sel) UiKit.color(this, R.color.tool_sel) else Color.TRANSPARENT, 8f, if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.bar_line), 1f)
-                tplBtns[i].setTextColor(if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.icon))
-            }
-        }
-        var row: LinearLayout? = null
-        Template.entries.forEachIndexed { idx, t ->
-            if (idx % 3 == 0) {
-                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, UiKit.dp(this@LibraryActivity, 4f), 0, 0) }
-                box.addView(row)
-            }
-            val b = TextView(this).apply {
-                text = t.label
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(UiKit.dp(this@LibraryActivity, 6f), UiKit.dp(this@LibraryActivity, 8f), UiKit.dp(this@LibraryActivity, 6f), UiKit.dp(this@LibraryActivity, 8f))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = if (idx % 3 < 2) UiKit.dp(this@LibraryActivity, 6f) else 0
-                }
-                setOnClickListener { tpl = t; styleTpls() }
-            }
-            tplBtns.add(b)
-            row!!.addView(b)
-        }
-        styleTpls()
-
-        box.addView(section("纸张底色"))
-        val bgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val bgDots = ArrayList<ColorDotView>()
-        UiKit.PAPER_COLORS.forEach { (col, lbl) ->
-            val wrap = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val d = ColorDotView(this, 32f).apply {
-                dotColor = col
-                isPicked = col == paperBg
-                setOnClickListener {
-                    paperBg = col
-                    bgDots.forEach { bd -> bd.isPicked = bd.dotColor == paperBg }
-                }
-            }
-            bgDots.add(d)
-            wrap.addView(d)
-            wrap.addView(TextView(this).apply { text = lbl; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(UiKit.color(this@LibraryActivity, R.color.icon_dim)) })
-            bgRow.addView(wrap)
-        }
-        box.addView(bgRow)
+        box.addView(paper.view)
 
         box.addView(section("页面比例 / 模式"))
         val sizes = listOf(
@@ -1874,7 +2021,7 @@ class LibraryActivity : AppearanceActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = if (idx < sizes.lastIndex) UiKit.dp(this@LibraryActivity, 5f) else 0
                 }
-                setOnClickListener { sizeIdx = idx; styleSizes(); styleTpls() }
+                setOnClickListener { sizeIdx = idx; styleSizes(); paper.setInfinite(idx == 3) }
             }
             sizeBtns.add(b)
             sizeRow.addView(b)
@@ -1889,8 +2036,10 @@ class LibraryActivity : AppearanceActivity() {
             .setPositiveButton("创建") { _, _ ->
                 val title = nameEt.text.toString().trim().ifEmpty { "未命名笔记本" }
                 val (w, h, inf) = sizes[sizeIdx].second
-                Prefs.defaultTemplate = tpl.ordinal
-                val entry = Repo.createNotebook(title, currentFolderId, coverColor, tpl, paperBg, w, h, isInfinite = inf)
+                val selected = paper.choice
+                selected.remember(inf)
+                val entry = Repo.createNotebook(title, currentFolderId, coverColor, selected.template,
+                    selected.background, w, h, inf, selected.style)
                 refreshShelf()
                 openEntry(entry)
             }
@@ -2004,7 +2153,7 @@ class LibraryActivity : AppearanceActivity() {
                     imported.add(if (markdownOnly) Repo.importMarkdown(this, uri, parent) else importDocument(uri, name, parent))
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    failures.add("${name.ifBlank { "\u672a\u77e5\u6587\u4ef6" }}?${e.message ?: "\u5bfc\u5165\u5931\u8d25"}")
+                    failures.add("${name.ifBlank { "未知文件" }}\n${e.message ?: "导入失败"}")
                 }
             }
             App.ui {
@@ -2013,7 +2162,7 @@ class LibraryActivity : AppearanceActivity() {
                 if (failures.isNotEmpty()) {
                     AlertDialog.Builder(this)
                         .setTitle("\u5df2\u5bfc\u5165 ${imported.size} \u4e2a\uff0c\u5931\u8d25 ${failures.size} \u4e2a")
-                        .setMessage(failures.joinToString("\n"))
+                        .setMessage(failures.joinToString("\n\n"))
                         .setPositiveButton("\u786e\u5b9a", null)
                         .show()
                 } else if (files.size == 1) {
@@ -2031,7 +2180,7 @@ class LibraryActivity : AppearanceActivity() {
         val mime = runCatching { contentResolver.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
         val officeKind = OfficeImporter.detectKind(name, mime)
         val entry = when {
-            officeKind != null || name.endsWith(".doc") || name.endsWith(".ppt") ->
+            officeKind != null || name.endsWith(".ppt") ->
                 OfficeImporter.importOffice(this, uri, parent, officeKind)
             name.endsWith(".xmind") || mime.contains("xmind") -> Repo.importXMind(this, uri, parent)
             name.endsWith(".md") || name.endsWith(".markdown") || mime == "text/markdown" -> Repo.importMarkdown(this, uri, parent)
@@ -2051,8 +2200,17 @@ class LibraryActivity : AppearanceActivity() {
     }
 
     private fun importSniffedDocument(uri: Uri, parent: String?): LibEntry {
-        val header = ByteArray(5)
-        val length = contentResolver.openInputStream(uri)?.use { it.read(header) } ?: 0
+        val header = ByteArray(8)
+        val length = contentResolver.openInputStream(uri)?.use { input ->
+            var offset = 0
+            while (offset < header.size) {
+                val count = input.read(header, offset, header.size - offset)
+                if (count <= 0) break
+                offset += count
+            }
+            offset
+        } ?: 0
+        if (OfficeImporter.isCompoundDocument(header)) return OfficeImporter.importOffice(this, uri, parent)
         if (length >= 4 && header[0] == '%'.code.toByte() && header[1] == 'P'.code.toByte() &&
             header[2] == 'D'.code.toByte() && header[3] == 'F'.code.toByte()) {
             return Repo.importPdf(this, uri, parent)
@@ -2171,14 +2329,28 @@ class LibraryActivity : AppearanceActivity() {
             .show()
     }
 
+    private fun locateEntry(id: String) {
+        val entry = Repo.getActive(id) ?: return
+        if (selectMode) exitSelectMode(refresh = false)
+        activeTab = NavTab.ALL
+        currentFolderId = entry.parentId
+        locatedId = entry.id
+        searchEt.clearFocus()
+        if (searchQuery.isNotEmpty()) searchEt.setText("") else refreshShelf()
+        val index = currentVisibleItems.indexOfFirst { it.id == id }
+        if (index >= 0) gridLayoutManager.scrollToPositionWithOffset(index, UiKit.dp(this, 8f))
+        rv.removeCallbacks(clearLocation)
+        rv.postDelayed(clearLocation, 2800)
+    }
+
     private fun showEntryInfoDialog(e: LibEntry) {
         val kind = when (e.type) {
-            EntryType.FOLDER -> "文件夹（含 ${if (e.isTrashed) Repo.trashedChildrenCount(e.id) else Repo.children(e.id).size} 项）"
+            EntryType.FOLDER -> "文件夹（含 ${if (e.isTrashed) Repo.trashedChildrenCount(e.id) else childrenByParent[e.id].orEmpty().size} 项）"
             EntryType.MARKDOWN -> "Markdown 文档"
             EntryType.XMIND -> "XMind 思维导图"
             EntryType.NOTEBOOK -> when (Repo.notebookOrigin(e.id)) {
                 "PDF" -> "PDF 批注笔记本"
-                "DOCX" -> "Word 批注笔记本"
+                "DOC", "DOCX" -> "Word 批注笔记本"
                 "PPTX" -> "PPT 批注笔记本"
                 "XMIND" -> "思维导图批注笔记本"
                 "INF" -> "无限画布"
@@ -2195,6 +2367,7 @@ class LibraryActivity : AppearanceActivity() {
         val dlg = AlertDialog.Builder(this)
             .setTitle("文件详情")
             .setMessage(buildMsg(initSz, ""))
+            .apply { if (!e.isTrashed) setNeutralButton("打开所在文件夹") { _, _ -> locateEntry(e.id) } }
             .setPositiveButton("关闭", null)
             .show()
         App.bg {
@@ -2217,10 +2390,14 @@ class LibraryActivity : AppearanceActivity() {
         if (ids.isEmpty()) return
         val hasFolder = ids.any { Repo.get(it)?.type == EntryType.FOLDER }
         val doMove = {
-            Repo.moveToTrash(ids)
+            val batch = Repo.moveToTrash(ids)
             if (currentFolderId != null && Repo.getActive(currentFolderId) == null) currentFolderId = null
-            Toast.makeText(this, "已移入回收站（可在左侧回收站恢复）", Toast.LENGTH_SHORT).show()
             if (selectMode) exitSelectMode() else refreshShelf()
+            com.google.android.material.snackbar.Snackbar.make(rv, "已移入回收站 · ${ids.size} 项", 6500)
+                .setAction("撤销") {
+                    if (Repo.undoTrash(ids, batch)) refreshShelf()
+                    else Toast.makeText(this, "项目状态已变化，请查看回收站", Toast.LENGTH_SHORT).show()
+                }.show()
         }
         if (hasFolder || ids.size > 1) {
             val title = if (ids.size == 1) "将文件夹「${Repo.get(ids[0])?.name ?: ""}」移入回收站？" else "将已选的 ${ids.size} 项移入回收站？"
@@ -2309,8 +2486,11 @@ class LibraryActivity : AppearanceActivity() {
             setOnClickListener { dlg?.dismiss(); onClick() }
         }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
-        box.addView(actionBtn("📦 导出整库备份 (.zip)", UiKit.color(this, R.color.brand), Color.WHITE) {
-            exportBackupDoc.launch("InkNote_Backup_$stamp.zip")
+        box.addView(actionBtn("自动增量备份与单文件恢复", UiKit.color(this, R.color.brand), Color.WHITE) {
+            incrementalBackup().show()
+        })
+        box.addView(actionBtn("📦 导出整库备份 (.zip)", neutralBtnBg, UiKit.color(this, R.color.icon), bordered = true) {
+            exportBackupDoc.launch("${getString(R.string.app_name)}_Backup_$stamp.zip")
         })
         box.addView(actionBtn("📥 从备份文件恢复 (.zip)", neutralBtnBg, UiKit.color(this, R.color.icon), bordered = true) {
             importBackupDoc.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
@@ -2326,7 +2506,7 @@ class LibraryActivity : AppearanceActivity() {
 
         dlg = AlertDialog.Builder(this)
             .setTitle("文件存储与整库备份")
-            .setView(box)
+            .setView(scrolling(box))
             .setNegativeButton("关闭", null)
             .show()
 
@@ -2369,10 +2549,9 @@ class LibraryActivity : AppearanceActivity() {
                         val n = Repo.importBackupZip(this, uri)
                         App.ui {
                             if (isFinishing || isDestroyed) return@ui
-                            coverCache.evictAll()
+                            clearCovers()
                             mdSnippetCache.evictAll()
                             sizeCache.clear()
-                            EditorActivity.openTabIds.clear()
                             com.inknote.app.ink.InkCanvasView.clearClipboard()
                             currentFolderId = null
                             activeTab = NavTab.ALL

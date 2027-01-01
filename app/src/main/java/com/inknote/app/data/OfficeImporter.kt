@@ -26,27 +26,24 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/**
- * Pure-Kotlin native OOXML importer for Word (.docx) and PowerPoint (.pptx).
- * Parses XML + embedded media directly from the ZIP archive and renders crisp
- * multi-page vector+image PDFs that open natively in InkNote for full annotation
- * and margin expansion.
- */
 object OfficeImporter {
 
     private const val EMU_PER_PT = 12700f
 
     enum class DocKind(val tag: String, val coverColor: Int) {
+        DOC("DOC", 0xFF2B579A.toInt()),
         DOCX("DOCX", 0xFF2B579A.toInt()),
         PPTX("PPTX", 0xFFD24726.toInt()),
     }
 
     fun detectKind(name: String?, mime: String?): DocKind? {
         val n = name?.lowercase() ?: ""
-        val m = mime?.lowercase() ?: ""
+        val m = mime?.substringBefore(';')?.trim()?.lowercase() ?: ""
         return when {
+            n.endsWith(".doc") -> DocKind.DOC
             n.endsWith(".docx") || m.contains("wordprocessingml") -> DocKind.DOCX
             n.endsWith(".pptx") || m.contains("presentationml") -> DocKind.PPTX
+            m == "application/msword" || m == "application/vnd.ms-word" -> DocKind.DOC
             else -> null
         }
     }
@@ -95,75 +92,68 @@ object OfficeImporter {
         }
     }
 
-    /** Imports a .docx or .pptx URI into the library as an annotatable notebook. Call off UI thread. */
+    private val compoundHeader = byteArrayOf(-48, -49, 17, -32, -95, -79, 26, -31)
+
+    internal fun isCompoundDocument(header: ByteArray) = header.contentEquals(compoundHeader)
+
     fun importOffice(ctx: Context, uri: Uri, parentId: String?, forcedKind: DocKind? = null): LibEntry {
-        val rawName = Repo.displayName(ctx, uri)
-        val mime = try { ctx.contentResolver.getType(uri) } catch (_: Exception) { null }
-        val tmpZip = File(ctx.cacheDir, "office_${System.nanoTime()}.zip")
+        val name = Repo.displayName(ctx, uri).orEmpty()
+        val requested = forcedKind ?: detectKind(name, runCatching { ctx.contentResolver.getType(uri) }.getOrNull())
+        val source = File.createTempFile("office_", ".tmp", ctx.cacheDir)
         try {
-            val header = ByteArray(4)
-            var headerLen = 0
-            val inp = ctx.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
-            inp.use { src ->
-                FileOutputStream(tmpZip).use { dst ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val n = src.read(buf)
-                        if (n <= 0) break
-                        if (headerLen < 4) {
-                            val take = min(4 - headerLen, n)
-                            System.arraycopy(buf, 0, header, headerLen, take)
-                            headerLen += take
-                        }
-                        dst.write(buf, 0, n)
-                    }
+            val input = ctx.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
+            input.use { src -> source.outputStream().use { dst -> src.copyTo(dst) } }
+            val header = ByteArray(8)
+            if (source.length() < header.size) throw IllegalArgumentException("文档为空或不完整")
+            source.inputStream().use { java.io.DataInputStream(it).readFully(header) }
+            if (isCompoundDocument(header)) {
+                return importPages(name, parentId, DocKind.DOC) { output ->
+                    val document = LegacyWord.read(source)
+                    renderWordToPdf(document.blocks, output, document::decodeImage)
                 }
             }
-            if (headerLen < 4 || header[0] != 'P'.code.toByte() || header[1] != 'K'.code.toByte()) {
-                throw IllegalArgumentException("暂仅支持新版 .docx / .pptx 格式（不支持旧版 .doc / .ppt 二进制格式，可先另存为 .docx / .pptx 或 PDF）")
+            if (header[0] != 'P'.code.toByte() || header[1] != 'K'.code.toByte()) {
+                throw IllegalArgumentException(when {
+                    requested == DocKind.DOC -> "未识别出 Word 二进制文档，请检查文件格式或另存为 .docx"
+                    name.endsWith(".ppt", true) -> "旧版 PowerPoint 请先另存为 .pptx 或 PDF"
+                    else -> "无法识别的 Office 文档格式"
+                })
             }
-
-            ZipArchive(ZipFile(tmpZip)).use { entries ->
-                val kind = forcedKind ?: detectKind(rawName, mime) ?: when {
+            ZipArchive(ZipFile(source)).use { entries ->
+                val kind = when {
                     entries.containsKey("word/document.xml") -> DocKind.DOCX
                     entries.containsKey("ppt/presentation.xml") -> DocKind.PPTX
-                    else -> throw IllegalArgumentException("无法识别的 Office 文档格式")
+                    else -> throw IllegalArgumentException("文档不完整，未找到 Word 或 PowerPoint 正文")
                 }
-
-                val title = rawName
-                    ?.removeSuffix(".docx")?.removeSuffix(".DOCX")
-                    ?.removeSuffix(".pptx")?.removeSuffix(".PPTX")
-                    ?.ifBlank { null }
-                    ?: if (kind == DocKind.DOCX) "Word 文档" else "PPT 演示文稿"
-
-                val id = newId()
-                val dir = Repo.notebookDir(id).apply { mkdirs() }
-                val pdfFile = File(dir, "source.pdf")
-                try {
-                    when (kind) {
-                        DocKind.DOCX -> renderDocxToPdf(entries, pdfFile)
-                        DocKind.PPTX -> renderPptxToPdf(entries, pdfFile)
-                    }
-
-                    // Persist origin tag ("DOCX" or "PPTX") for badge display on bookshelf
-                    File(dir, "origin.txt").writeText(kind.tag)
-                    Repo.invalidateNotebookMeta(id)
-
-                    val entry = Repo.createFromPdfFile(id, pdfFile, title, parentId, kind.coverColor)
-                    val nb = Repo.loadNotebook(entry.id)
-                    if (nb != null && nb.pages.isNotEmpty()) {
-                        Exporter.saveCover(entry.id, nb.pages[0], dir, pdfFile)
-                    }
-                    return entry
-                } catch (t: Throwable) {
-                    dir.deleteRecursively()
-                    Repo.invalidateNotebookMeta(id)
-                    throw t
+                return importPages(name, parentId, kind) { output ->
+                    if (kind == DocKind.DOCX) renderDocxToPdf(entries, output) else renderPptxToPdf(entries, output)
                 }
             }
+        } catch (e: OutOfMemoryError) {
+            throw IllegalArgumentException("文档或内嵌图片过大，内存不足，请分成较小文件后导入", e)
         } finally {
-            tmpZip.delete()
+            source.delete()
         }
+    }
+
+    private fun importPages(name: String, parent: String?, kind: DocKind, render: (File) -> Unit): LibEntry {
+        val title = name.replace(Regex("[.](docx?|pptx?)$", RegexOption.IGNORE_CASE), "").ifBlank {
+            if (kind == DocKind.PPTX) "PPT 演示文稿" else "Word 文档"
+        }
+        val id = newId()
+        val dir = Repo.notebookDir(id).apply { mkdirs() }
+        val pdf = File(dir, "source.pdf")
+        val entry = try {
+            render(pdf)
+            File(dir, "origin.txt").writeText(kind.tag)
+            Repo.createFromPdfFile(id, pdf, title, parent, kind.coverColor)
+        } catch (t: Throwable) {
+            dir.deleteRecursively()
+            Repo.invalidateNotebookMeta(id)
+            throw t
+        }
+        Repo.loadNotebook(id)?.pages?.firstOrNull()?.let { Exporter.saveCover(id, it, dir, pdf) }
+        return entry
     }
 
     private fun parseRels(xmlBytes: ByteArray?): Map<String, String> {
@@ -212,11 +202,8 @@ object OfficeImporter {
         } catch (_: Exception) { fallback }
     }
 
-    // =========================================================================
-    // WORD (.docx) PARSER & RENDERER
-    // =========================================================================
 
-    private sealed class DocBlock {
+    internal sealed class DocBlock {
         class Para(
             val text: CharSequence,
             val align: Layout.Alignment,
@@ -244,7 +231,7 @@ object OfficeImporter {
         object PageBreak : DocBlock()
     }
 
-    private class TableCell(
+    internal class TableCell(
         val text: CharSequence,
         val span: Int = 1,
         val bgColor: Int? = null,
@@ -256,9 +243,12 @@ object OfficeImporter {
         val rels = parseRels(entries["word/_rels/document.xml.rels"])
         val styleFontSizes = parseDocxStyles(entries["word/styles.xml"])
         val blocks = parseDocxBody(docXml, rels, styleFontSizes)
+        renderWordToPdf(blocks, outFile) { entries.decodeBitmap(it, 1600) }
+    }
 
-        val pw = Page.A4_W.toInt() // 595
-        val ph = Page.A4_H.toInt() // 842
+    private fun renderWordToPdf(blocks: List<DocBlock>, outFile: File, image: (String) -> Bitmap?) {
+        val pw = Page.A4_W.toInt()
+        val ph = Page.A4_H.toInt()
         val marginX = 48f
         val marginTop = 50f
         val marginBot = 48f
@@ -333,7 +323,6 @@ object OfficeImporter {
                                 endLine++
                             }
                             if (endLine == line) {
-                                // Current line doesn't fit on remaining page
                                 if (curY > marginTop + 2f) {
                                     startNewPage()
                                     continue
@@ -366,7 +355,7 @@ object OfficeImporter {
                         curY += block.spaceAfter
                     }
                     is DocBlock.Image -> {
-                        val bmp = entries.decodeBitmap(block.mediaPath, 1600) ?: continue
+                        val bmp = image(block.mediaPath) ?: continue
                         try {
                             val maxH = (contentMaxY - marginTop) * 0.85f
                             var w = if (block.widthPt > 4f) block.widthPt else bmp.width * 0.5f
@@ -393,7 +382,6 @@ object OfficeImporter {
                         val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; color = 0xFF1F2430.toInt() }
 
                         for (row in block.rows) {
-                            // Measure row height
                             val layouts = ArrayList<Triple<Int, Float, StaticLayout>>()
                             var colCursor = 0
                             var rowH = 18f
@@ -417,7 +405,6 @@ object OfficeImporter {
                             var cellIdx = 0
                             colCursor = 0
                             for ((colStart, cw, l) in layouts) {
-                                // compute exact x
                                 cx = marginX
                                 for (k in 0 until colStart) cx += colW[k]
                                 val cell = row[cellIdx++]
@@ -632,7 +619,6 @@ object OfficeImporter {
             xp.next()
         }
 
-        // Heading / Title styling defaults
         val lowerStyle = styleId.lowercase()
         var basePt = styleSizes[styleId] ?: 11.5f
         var headingBold = false
@@ -665,7 +651,6 @@ object OfficeImporter {
         if (ssb.isNotEmpty() || hasBottomRule) {
             out.add(DocBlock.Para(ssb, align, basePt, indentLeft, spaceBefore, spaceAfter, bgColor, hasBottomRule, pageBreakBefore))
         } else if (inlineImages.isEmpty() && !pageBreakBefore && !trailingPageBreak) {
-            // Preserve intentional blank paragraph spacing
             out.add(DocBlock.Para(" ", align, 8f, 0f, 0f, 3f, null, false, false))
         } else if (pageBreakBefore) {
             out.add(DocBlock.PageBreak)
@@ -753,9 +738,6 @@ object OfficeImporter {
         else -> null
     }
 
-    // =========================================================================
-    // POWERPOINT (.pptx) PARSER & RENDERER
-    // =========================================================================
 
     private class PptRect(val x: Float, val y: Float, val w: Float, val h: Float, val rotDeg: Float = 0f)
 
@@ -782,7 +764,6 @@ object OfficeImporter {
         val presRels = parseRels(entries["ppt/_rels/presentation.xml.rels"])
         val themeColors = parsePptTheme(entries)
 
-        // Read slide dimensions & ordered slide list
         var slideW = 960f
         var slideH = 540f
         val slidePaths = ArrayList<String>()
@@ -808,7 +789,6 @@ object OfficeImporter {
             }
             xp.next()
         }
-        // Fallback: sorted ppt/slides/slide*.xml if sldIdLst wasn't resolved
         if (slidePaths.isEmpty()) {
             entries.keys.filter { it.matches(Regex("ppt/slides/slide\\d+\\.xml")) }
                 .sortedBy { Regex("\\d+").find(it)?.value?.toIntOrNull() ?: 0 }
@@ -830,7 +810,6 @@ object OfficeImporter {
                 val relsPath = slidePath.substringBeforeLast('/') + "/_rels/" + slidePath.substringAfterLast('/') + ".rels"
                 val slideRels = parseRels(entries[relsPath])
 
-                // Load layout placeholder boxes & fallback background if present
                 val layoutTarget = slideRels.values.firstOrNull { it.contains("slideLayout") }
                 val layoutPath = layoutTarget?.let { resolvePath("ppt/slides", it) }
                 val layoutInfo = layoutPath?.let { entries[it] }?.let { parseSlideLayout(it, themeColors) }
@@ -840,7 +819,6 @@ object OfficeImporter {
                 val page = doc.startPage(info)
                 val c = page.canvas
 
-                // Background
                 c.drawColor(parsed.bgColor ?: layoutInfo?.bgColor ?: Color.WHITE)
                 c.save()
                 if (fitScale < 0.999f) c.scale(fitScale, fitScale)
@@ -850,7 +828,6 @@ object OfficeImporter {
                     }
                 }
 
-                // Elements
                 for (el in parsed.elements) {
                     when (el) {
                         is SlideElem.Picture -> {
@@ -967,7 +944,6 @@ object OfficeImporter {
 
     private fun parsePptTheme(entries: ZipArchive): Map<String, Int> {
         val map = HashMap<String, Int>()
-        // Default Office theme fallbacks
         map["dk1"] = 0xFF1F2430.toInt(); map["tx1"] = 0xFF1F2430.toInt()
         map["lt1"] = 0xFFFFFFFF.toInt(); map["bg1"] = 0xFFFFFFFF.toInt()
         map["dk2"] = 0xFF334155.toInt(); map["tx2"] = 0xFF334155.toInt()
@@ -1332,7 +1308,6 @@ object OfficeImporter {
             xp.next()
         }
 
-        // Resolve missing transform from layout placeholder or sensible slide defaults
         val isLine = geom == "line" || geom == "straightConnector1"
         var rect: PptRect? = if (!x.isNaN() && ((w > 1f && h > 1f) || (isLine && (w > 1f || h > 1f)))) {
             PptRect(offX + x * scaleX, offY + y * scaleY, w * scaleX, h * scaleY, rot)

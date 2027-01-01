@@ -54,6 +54,7 @@ class MarkdownActivity : AppearanceActivity() {
     )
 
     private var entryId: String? = null
+    private lateinit var viewport: DocumentViewport
     private var docTitle: String = "Markdown 文档"
     private var contentText: String = ""
     private var mode = Mode.READ
@@ -61,6 +62,7 @@ class MarkdownActivity : AppearanceActivity() {
     private var dirty = false
 
     private lateinit var rootLayout: LinearLayout
+    private val retrySave by lazy { UiKit.saveRetry(this, "文档") { saveIfNeeded() } }
     private lateinit var titleTv: TextView
     private lateinit var modeBtn: TextView
     private lateinit var searchBar: LinearLayout
@@ -173,7 +175,6 @@ class MarkdownActivity : AppearanceActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -214,7 +215,6 @@ class MarkdownActivity : AppearanceActivity() {
             setBackgroundColor(UiKit.color(this@MarkdownActivity, R.color.bar_line))
         })
 
-        // Collapsible Search Bar
         searchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -261,13 +261,11 @@ class MarkdownActivity : AppearanceActivity() {
         searchBar.addView(closeSearch)
         rootLayout.addView(searchBar)
 
-        // Content Area (Editor + Reader)
         contentRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        // Editor pane
         editScroll = ScrollView(this).apply {
             isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -300,7 +298,6 @@ class MarkdownActivity : AppearanceActivity() {
             setBackgroundColor(UiKit.color(this@MarkdownActivity, R.color.bar_line))
         }
 
-        // Reader pane (centered paper column for comfortable tablet reading)
         readScroll = ScrollView(this).apply {
             isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -328,7 +325,9 @@ class MarkdownActivity : AppearanceActivity() {
         contentRow.addView(editScroll)
         contentRow.addView(splitDivider)
         contentRow.addView(readScroll)
-        rootLayout.addView(contentRow)
+        rootLayout.addView(retrySave, -1, -2)
+        viewport = DocumentViewport(contentRow, entryId)
+        rootLayout.addView(viewport)
         UiKit.applySystemBarInsets(rootLayout, includeIme = true)
         setContentView(rootLayout)
     }
@@ -370,7 +369,6 @@ class MarkdownActivity : AppearanceActivity() {
                 modeBtn.text = "阅读预览"
             }
         }
-        // adjust paper width when switching between split and full
         val lp = readPaper.layoutParams as FrameLayout.LayoutParams
         val maxW = UiKit.dp(this, 780f)
         val avail = (if (m == Mode.SPLIT) resources.displayMetrics.widthPixels / 2 else resources.displayMetrics.widthPixels) - UiKit.dp(this, 36f)
@@ -427,7 +425,6 @@ class MarkdownActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= TOC & Search
 
     private fun extractHeadings(): List<Heading> {
         val out = ArrayList<Heading>()
@@ -470,7 +467,6 @@ class MarkdownActivity : AppearanceActivity() {
         var targetOff = -1
         for (i in 0..targetIdx) {
             val title = headings[i].title
-            // Prefer standalone heading line match over inline paragraph substring
             var pos = -1
             var cursor = from
             while (cursor < full.length) {
@@ -545,7 +541,6 @@ class MarkdownActivity : AppearanceActivity() {
         searchCountTv.text = if (searchMatches.isEmpty()) "0/0" else "${searchCursor + 1}/${searchMatches.size}"
     }
 
-    // ========================================================================= Appearance & Export
 
     private fun showAppearancePopup(anchor: View) {
         activePopup?.dismiss()
@@ -630,6 +625,7 @@ class MarkdownActivity : AppearanceActivity() {
         activePopup?.dismiss()
         activePopup = anchor.panel {
             section("文档")
+            rotationItem(this@MarkdownActivity, entryId, viewport)
             if (entryId == null) item("保存到书架", R.drawable.ic_save) { saveExternalToLibrary() }
             else item("查看关联位置", R.drawable.ic_link) { entryId?.let { Knowledge.backlinks(this@MarkdownActivity, it) } }
             item("转为可手写批注的笔记本", R.drawable.ic_pen) { convertToAnnotatableNotebook() }
@@ -729,6 +725,7 @@ class MarkdownActivity : AppearanceActivity() {
         return try {
             val entry = Repo.createMarkdown(docTitle, null, contentText)
             entryId = entry.id
+            DocumentRotation.save(entryId, viewport.turns)
             dirty = false
             Toast.makeText(this, "已保存到书架", Toast.LENGTH_SHORT).show()
             true
@@ -763,9 +760,11 @@ class MarkdownActivity : AppearanceActivity() {
             Repo.atomicWrite(Repo.mdFile(id), contentText.toByteArray(Charsets.UTF_8))
             Repo.touch(id)
             dirty = false
+            retrySave.visibility = View.GONE
             true
         } catch (e: Exception) {
             e.printStackTrace()
+            retrySave.visibility = View.VISIBLE
             Toast.makeText(this, "保存失败：${e.message}", Toast.LENGTH_LONG).show()
             false
         }

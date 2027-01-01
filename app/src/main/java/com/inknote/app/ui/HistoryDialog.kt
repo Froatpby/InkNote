@@ -74,11 +74,9 @@ internal object HistoryDialog {
                             a.prepare("正在恢复…", {
                                 NotebookSerializer.write(updated)
                             }) { bytes ->
-                                // The final rename and swapping the on-screen document share one UI turn.
-                                // If this dialog was destroyed while preparing, nothing was replaced.
                                 runCatching {
                                     Versions.capture(id, "恢复前")
-                                    check(Repo.saveNotebookBytesOrdered(id, bytes, Repo.nextSaveSeq(id), true))
+                                    check(Repo.saveNotebookBytesOrdered(id, bytes, Repo.nextSaveSeq(id), true, updated.pages))
                                     Repo.markReplaced(id)
                                 }.fold({
                                     reload(updated)

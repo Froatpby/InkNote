@@ -1,4 +1,3 @@
-"""Exercise the Android client's real TLS transport with isolated, disposable data."""
 
 import tempfile, subprocess, os, threading, socket, json
 from pathlib import Path
@@ -82,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
             "--console=plain",
             ":app:assembleDebug",
             ":app:testDebugUnitTest",
-            "--rerun",  # Always exercise this run's disposable peer, including on unchanged sources.
+            "--rerun",
             "-Dorg.gradle.caching=false",
         ],
         cwd=root,

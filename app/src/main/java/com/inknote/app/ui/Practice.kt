@@ -13,7 +13,6 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 
-/** Attempts are ordinary books: independent ink, shared immutable media, normal sync and export. */
 internal object Practice {
     private fun state(root: String) = JSONObject().put("practice", root).put("current", "answer")
         .put("layers", JSONObject()
@@ -130,16 +129,34 @@ internal object Practice {
                 val cv = InkCanvasView(a).apply { setDocument(book, dir, null) }
                 val overlay = OverlayView(a); cv.overlay = overlay
                 box.addView(cv); box.addView(overlay)
-                val pen = a.pill("✓ 笔") {}; val eraser = a.pill("橡皮") {}
-                pen.setOnClickListener { cv.tool = Tool.PEN; pen.text = "✓ 笔"; eraser.text = "橡皮" }
-                eraser.setOnClickListener { cv.tool = Tool.ERASER; pen.text = "笔"; eraser.text = "✓ 橡皮" }
+                var penName = "笔"
+                val pen = a.pill(a.getString(com.inknote.app.R.string.ink_pen_selected, penName)) {}.apply { isSelected = true }
+                val eraser = a.pill("橡皮") {}
+                pen.bindWritingPen { tool ->
+                    cv.tool = tool
+                    pen.isSelected = true
+                    penName = checkNotNull(tool.kind).label
+                    pen.text = a.getString(com.inknote.app.R.string.ink_pen_selected, penName)
+                    eraser.text = "橡皮"
+                }
+                eraser.setOnClickListener {
+                    cv.tool = Tool.ERASER
+                    pen.isSelected = false
+                    pen.text = penName
+                    eraser.text = "✓ 橡皮"
+                }
                 bar.addView(pen); bar.addView(eraser)
                 bar.addView(a.pill("撤销") { cv.undoAction() }); bar.addView(a.pill("重做") { cv.redoAction() })
                 bar.addView(a.pill("清空草稿") { cv.clearPage(0) })
                 bar.addView(a.pill("看解析") {
                     a.prepare("正在打开解析…", reveal) { shown ->
                         val solution = a.column()
-                        if (shown != null) solution.addView(ImageView(a).apply { adjustViewBounds = true; setImageBitmap(shown) })
+                        if (shown != null) solution.addView(ImageView(a).apply {
+                            adjustViewBounds = true
+                            setImageBitmap(shown)
+                            contentDescription="点按放大解析"
+                            setOnClickListener { ExcerptPreview.zoom(a,shown) }
+                        })
                         solution.addView(TextView(a).apply { this.text = answer.ifBlank { "暂未填写文字解析" } })
                         AlertDialog.Builder(a).setTitle("答案与解析").setView(a.scrolling(solution))
                             .setPositiveButton("继续答题", null).show()

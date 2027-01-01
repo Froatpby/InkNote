@@ -48,6 +48,7 @@ class XMindActivity : AppearanceActivity() {
     )
 
     private var entryId: String? = null
+    private lateinit var viewport: DocumentViewport
     private var originalZipBytes: ByteArray? = null
     private var docTitle: String = "思维导图"
     private var sheets: ArrayList<XMindSheet> = ArrayList()
@@ -77,6 +78,7 @@ class XMindActivity : AppearanceActivity() {
     private lateinit var editBarRow: LinearLayout
 
     private val autoSaveRunnable = Runnable { saveAsync() }
+    private val retrySave by lazy { UiKit.saveRetry(this, "导图", ::saveNowWithFeedback) }
 
     private val saveXMindDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/x-xmind")) { uri ->
         if (uri == null || sheets.isEmpty()) return@registerForActivityResult
@@ -192,7 +194,6 @@ class XMindActivity : AppearanceActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    // ========================================================================= UI Build
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
@@ -200,7 +201,6 @@ class XMindActivity : AppearanceActivity() {
             setBackgroundColor(UiKit.color(this@XMindActivity, R.color.bar))
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -273,7 +273,6 @@ class XMindActivity : AppearanceActivity() {
             setBackgroundColor(UiKit.color(this@XMindActivity, R.color.bar_line))
         })
 
-        // Top Node Editing Ribbon (placed right under top bar for comfortable tablet ergonomics)
         val editBarScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setBackgroundColor(UiKit.color(this@XMindActivity, R.color.bar))
@@ -291,7 +290,6 @@ class XMindActivity : AppearanceActivity() {
             setBackgroundColor(UiKit.color(this@XMindActivity, R.color.bar_line))
         })
 
-        // Multi-Sheet Tab Strip (shown automatically when workbook has >= 2 sheets)
         sheetBar = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setBackgroundColor(UiKit.color(this@XMindActivity, R.color.sidebar))
@@ -312,7 +310,6 @@ class XMindActivity : AppearanceActivity() {
         }
         root.addView(sheetDivider)
 
-        // Search Bar
         searchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -353,7 +350,6 @@ class XMindActivity : AppearanceActivity() {
         })
         root.addView(searchBar)
 
-        // Content Stack (Mind Map Canvas / Outline View)
         val content = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             setBackgroundColor(UiKit.color(this@XMindActivity, R.color.desk))
@@ -395,14 +391,15 @@ class XMindActivity : AppearanceActivity() {
         outlineScroll.addView(outlineCol)
         content.addView(mapView)
         content.addView(outlineScroll)
-        root.addView(content)
+        root.addView(retrySave, -1, -2)
+        viewport = DocumentViewport(content, entryId)
+        root.addView(viewport)
 
         UiKit.applySystemBarInsets(root)
         setContentView(root)
         rebuildEditBar()
     }
 
-    // ========================================================================= Top Edit Ribbon
 
     private fun singleLine(s: String): String = s.replace('\r', ' ').replace('\n', ' ').trim()
 
@@ -447,7 +444,6 @@ class XMindActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= Sheets Management
 
     private fun currentSheet(): XMindSheet? = sheets.getOrNull(activeSheet)
 
@@ -652,7 +648,6 @@ class XMindActivity : AppearanceActivity() {
         rebuildEditBar()
     }
 
-    // ========================================================================= Node Editing Operations
 
     private fun selectAndSync(node: XMindNode?, focus: Boolean = false) {
         selectedNode = node
@@ -947,7 +942,6 @@ class XMindActivity : AppearanceActivity() {
         box.addView(emptyHint)
         box.addView(chipsScroll)
 
-        // Input row
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -981,7 +975,6 @@ class XMindActivity : AppearanceActivity() {
         })
         box.addView(inputRow)
 
-        // Quick preset tags (horizontally scrollable for narrow dialogs)
         val presets = listOf("重点", "待办", "疑问", "已完成", "复习")
         val presetScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -1040,7 +1033,7 @@ class XMindActivity : AppearanceActivity() {
         val curParent = sheet.root.findParentOf(node)
         val candidates = ArrayList<Pair<String, XMindNode>>()
         fun walk(cur: XMindNode, depth: Int) {
-            if (cur === node) return // cannot move into itself or its own subtree
+            if (cur === node) return
             val indent = "    ".repeat(depth.coerceAtMost(6))
             val curMark = if (cur === curParent) "（当前父节点）" else ""
             candidates.add("$indent${if (depth == 0) "◎ " else "├ "}${singleLine(cur.title)}$curMark" to cur)
@@ -1132,7 +1125,6 @@ class XMindActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= Undo / Redo
 
     private fun snapshotSheets(): ArrayList<XMindSheet> {
         val copy = ArrayList<XMindSheet>(sheets.size)
@@ -1182,7 +1174,6 @@ class XMindActivity : AppearanceActivity() {
         redoBtn.isEnabled = canR; redoBtn.alpha = if (canR) 1f else 0.30f
     }
 
-    // ========================================================================= Persistence
 
     private fun markDirtyAndScheduleSave() {
         dirty = true
@@ -1216,8 +1207,8 @@ class XMindActivity : AppearanceActivity() {
                     pendingSaveSeq = null
                     if (!saved) {
                         dirty = true
-                        if (!isFinishing && !isDestroyed) toast("自动保存失败，请重试")
-                    }
+                        retrySave.visibility = View.VISIBLE
+                    } else if (!dirty) retrySave.visibility = View.GONE
                 }
             }
         }
@@ -1235,9 +1226,11 @@ class XMindActivity : AppearanceActivity() {
             val bytes = XMindParser.serialize(snap, orig, actId)
             check(Repo.saveXMindOrdered(id, bytes, seq)) { "文档已移除或已有更新" }
             dirty = false
+            retrySave.visibility = View.GONE
             true
         } catch (e: Exception) {
             dirty = true
+            retrySave.visibility = View.VISIBLE
             e.printStackTrace()
             toast("保存失败：${e.message}")
             false
@@ -1271,7 +1264,6 @@ class XMindActivity : AppearanceActivity() {
         if (saveSyncIfNeeded()) finish()
     }
 
-    // ========================================================================= View Modes & Outline Editing
 
     private fun showModeMenu(anchor: View) {
         if (sheets.isEmpty()) return
@@ -1366,7 +1358,6 @@ class XMindActivity : AppearanceActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
 
-            // Quick inline + child button
             topLine.addView(TextView(this).apply {
                 text = "+"
                 contentDescription = "添加子节点"
@@ -1382,7 +1373,6 @@ class XMindActivity : AppearanceActivity() {
                 }
             })
 
-            // Quick inline more actions button
             topLine.addView(UiKit.iconBtn(this, R.drawable.ic_more, "更多操作", sizeDp = 28f, padDp = 5f) {
                 selectAndSync(node)
                 showNodeActionSheet(node)
@@ -1429,12 +1419,12 @@ class XMindActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= Export & Share
 
     private fun showActionMenu(anchor: View) {
         if (sheets.isEmpty()) return
         anchor.panel {
             section("当前导图")
+            rotationItem(this@XMindActivity, entryId, viewport)
             item(if (entryId != null) "保存当前修改" else "保存到书架", R.drawable.ic_save) { saveNowWithFeedback() }
             item("新建画布", R.drawable.ic_add_sheet) { promptAddSheet() }
             item("重命名当前画布", R.drawable.ic_pen) { promptRenameSheet(activeSheet) }
@@ -1452,7 +1442,7 @@ class XMindActivity : AppearanceActivity() {
     private fun openSplitWithNotebook() {
         if (entryId == null && !saveExternalToLibrary()) return
         val mapId = entryId ?: return
-        val notebooks = Repo.all().filter { it.type == com.inknote.app.model.EntryType.NOTEBOOK }
+        val notebooks = Repo.shelfEntries().filter { it.type == com.inknote.app.model.EntryType.NOTEBOOK }
             .sortedByDescending { it.modified }
         if (notebooks.isEmpty()) {
             toast("\u4e66\u67b6\u4e2d\u8fd8\u6ca1\u6709\u53ef\u7528\u4e8e\u5206\u5c4f\u7684\u7b14\u8bb0\u672c")
@@ -1559,6 +1549,7 @@ class XMindActivity : AppearanceActivity() {
             val bytes = XMindParser.serialize(sheets, originalZipBytes, sheets.getOrNull(activeSheet)?.id)
             val entry = Repo.createXMindFromBytes(docTitle, null, bytes)
             entryId = entry.id
+            DocumentRotation.save(entryId, viewport.turns)
             dirty = false
             externalModified = false
             Toast.makeText(this, "已保存到书架，后续修改将自动保存", Toast.LENGTH_SHORT).show()

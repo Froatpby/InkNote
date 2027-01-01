@@ -16,7 +16,30 @@ internal object Knowledge {
         put("doc",id);put("page",page);put("node",node)
         if(rect!=null) put("region",listOf(rect.left,rect.top,rect.right,rect.bottom).joinToString(","))
     }
-    fun open(a:Activity,r:JSONObject,query:String="") {
+    fun sourceParts(ref:JSONObject):List<JSONObject> {
+        val parts=ref.optJSONArray("parts") ?: return listOf(ref)
+        val valid=(0 until parts.length()).mapNotNull { i ->
+            parts.optJSONObject(i)?.takeIf {
+                it.optString("doc")==ref.optString("doc") && it.optString("page").isNotEmpty() && !it.has("parts")
+            }
+        }
+        return valid.ifEmpty { listOf(ref) }
+    }
+    fun chooseSource(a:Activity,ref:JSONObject,open:(JSONObject)->Unit) {
+        val parts=sourceParts(ref)
+        if(parts.size==1) { open(parts.first());return }
+        val labels=parts.mapIndexed { i,part ->
+            val page=part.optInt("pageNumber")
+            if(page>0) "第 ${i+1} 段　摘录时第 $page 页" else "第 ${i+1} 段"
+        }
+        AlertDialog.Builder(a).setTitle("选择原文位置")
+            .setItems(labels.toTypedArray()) { _,i -> open(parts[i]) }
+            .setNegativeButton("取消",null).show()
+    }
+    fun open(a:Activity,r:JSONObject,query:String="") =
+        chooseSource(a,r) { part -> openPart(a,part,query) }
+
+    private fun openPart(a:Activity,r:JSONObject,query:String) {
         val e=Repo.getActive(r.optString("doc"))
         if(e==null) { Toast.makeText(a,"来源已移除，摘录仍可使用",Toast.LENGTH_LONG).show();return }
         val intent=when(e.type) {
@@ -29,24 +52,30 @@ internal object Knowledge {
     }
 
     fun choose(a:Activity,receive:(JSONObject)->Unit) {
-        val docs=Repo.all().filter { it.type!=EntryType.FOLDER }.sortedByDescending { it.modified }
+        val docs=Repo.shelfEntries().filter { it.type!=EntryType.FOLDER }.sortedByDescending { it.modified }
+        if(docs.isEmpty()) return a.notice("没有可关联的文档")
         AlertDialog.Builder(a).setTitle("关联到").setItems(docs.map { it.name }.toTypedArray()) { _,pos ->
             val e=docs[pos]
             when(e.type) {
-                EntryType.NOTEBOOK -> {
-                    val pages=Repo.loadIndex(e.id)?.pages ?: return@setItems
-                    AlertDialog.Builder(a).setTitle(e.name).setItems(pages.mapIndexed { i,p ->
+                EntryType.NOTEBOOK -> a.prepare("正在读取页面…",{
+                    val pages=checkNotNull(Repo.loadIndex(e.id)?.pages) { "无法读取笔记，请检查原文件" }
+                    val titles=pages.mapIndexed { i,p ->
                         "第 "+(i+1)+" 页  "+p.bookmarkLabel
-                    }.toTypedArray()) { _,i->receive(ref(e.id,pages[i].id)) }.show()
+                    }.toTypedArray()
+                    titles to pages.map { it.id }
+                }) { (titles,ids) ->
+                    AlertDialog.Builder(a).setTitle(e.name).setItems(titles) { _,i->receive(ref(e.id,ids[i])) }.show()
                 }
-                EntryType.XMIND -> runCatching {
-                    val nodes=mutableListOf<XMindNode>()
-                    fun scan(n:XMindNode) { nodes.add(n);n.children.forEach(::scan) }
+                EntryType.XMIND -> a.prepare("正在读取导图…",{
+                    val nodes=mutableListOf<Pair<String,String>>()
+                    fun scan(n:XMindNode) { nodes.add(n.id to n.title);n.children.forEach(::scan) }
                     XMindParser.parse(Repo.xmindFile(e.id)).forEach { scan(it.root) }
-                    AlertDialog.Builder(a).setTitle(e.name).setItems(nodes.map { it.title }.toTypedArray()) { _,i->
-                        receive(ref(e.id,node=nodes[i].id))
+                    nodes
+                }) { nodes ->
+                    AlertDialog.Builder(a).setTitle(e.name).setItems(nodes.map { it.second }.toTypedArray()) { _,i->
+                        receive(ref(e.id,node=nodes[i].first))
                     }.show()
-                }.onFailure { Toast.makeText(a,"导图读取失败",Toast.LENGTH_SHORT).show() }
+                }
                 else -> receive(ref(e.id))
             }
         }.show()
@@ -119,8 +148,9 @@ internal object Knowledge {
         App.bg {
             val out=mutableListOf<Pair<String,JSONObject>>()
             fun matches(r:JSONObject?)= r!=null && r.optString("doc")==id &&
-                (pageId==null || r.optString("page")==pageId) && (nodeId==null || r.optString("node")==nodeId)
-            for(e in Repo.all()) runCatching {
+                (pageId==null || sourceParts(r).any { it.optString("page")==pageId }) &&
+                (nodeId==null || r.optString("node")==nodeId)
+            for(e in Repo.shelfEntries()) runCatching {
                 if(e.type==EntryType.NOTEBOOK) Repo.loadIndex(e.id)?.pages?.forEachIndexed { i,p ->
                     for(t in p.items) if(t.meta.isNotEmpty()) {
                         val m=meta(t.meta)

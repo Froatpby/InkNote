@@ -14,15 +14,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Renders pages of a background PDF asynchronously and caches them as GPU (hardware) bitmaps. */
 class PdfPages internal constructor(private val source: PdfSource) {
     constructor(file: File) : this(AndroidPdfSource(file))
 
     private val exec = Executors.newSingleThreadExecutor()
     internal class Preview(val index: Int, val target: Int, val bitmap: Bitmap)
 
-    // A single full-size page can be almost 30 MiB. Each split pane has its
-    // own renderer, so budget by pixels rather than by number of pages.
     private val cache = object : LruCache<Int, Preview>(
         (Runtime.getRuntime().maxMemory() / 6).coerceIn(48L shl 20, 96L shl 20).toInt()
     ) {
@@ -36,14 +33,11 @@ class PdfPages internal constructor(private val source: PdfSource) {
     private val pending = HashMap<Int, Request>()
     private val closed = AtomicBoolean(false)
 
-    /** Target pixel width for on-screen rendering. */
     @Volatile
     var targetWidth = 1800
 
     val pageCount: Int = source.pageCount
 
-    /** The view may still hold a visible page that was evicted from the LRU.
-     * Keep it on screen while rendering a replacement after a divider drag. */
     internal fun preview(index: Int, previous: Preview?, onReady: () -> Unit): Preview? {
         if (closed.get() || index !in 0 until pageCount) return null
         val cached = cache.get(index)
@@ -59,7 +53,6 @@ class PdfPages internal constructor(private val source: PdfSource) {
         return cached ?: last
     }
 
-    /** Called after all visible pages have requested their images on the UI thread. */
     internal fun finishFrame() {
         if (pending.isEmpty()) return
         val iterator = pending.values.iterator()
@@ -111,7 +104,6 @@ class PdfPages internal constructor(private val source: PdfSource) {
         }
     }
 
-    /** Synchronous software render; call from a background thread only. */
     internal fun renderSoftware(index: Int, widthPx: Int, tile: PdfTile? = null): Bitmap? {
         if (closed.get()) return null
         return try { exec.submit(Callable { renderInternal(index, widthPx, tile) }).get() } catch (_: Exception) { null }
@@ -137,7 +129,6 @@ class PdfPages internal constructor(private val source: PdfSource) {
     }
 }
 
-/** Project the original PDF directly into the selected area, excluding notebook margins. */
 internal class PdfTile(val area: RectF, private val paper: RectF, val heightPx: Int) {
     fun transform(pageWidth: Int, pageHeight: Int, widthPx: Int): Matrix {
         val region = RectF(area)
@@ -196,6 +187,5 @@ private class AndroidPdfSource(file: File) : PdfSource {
         }
     }
 
-    // PdfRenderer takes ownership of the descriptor on successful construction.
     override fun close() = renderer.close()
 }

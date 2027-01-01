@@ -5,7 +5,6 @@ import android.graphics.*
 import android.view.View
 import com.inknote.app.R
 
-/** The same scene uses the actual paper, desk, ink and accent of each palette. */
 internal class PaletteScene(ctx: Context, private val theme: Palette) : View(ctx) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
@@ -52,7 +51,6 @@ internal class PaletteScene(ctx: Context, private val theme: Palette) : View(ctx
     }
 }
 
-/** Position and split previews use the very same chrome colours as the document. */
 internal class DeskScene(ctx: Context, private val dock: Int) : View(ctx) {
     private val pen=Paint(Paint.ANTI_ALIAS_FLAG)
     override fun onDraw(c: Canvas) {

@@ -11,7 +11,6 @@ object Geo {
         return hypot(px - (ax + t * dx), py - (ay + t * dy))
     }
 
-    /** Shortest distance between segment AB and segment CD. */
     fun segToSegDist(ax: Float, ay: Float, bx: Float, by: Float, cx: Float, cy: Float, dx: Float, dy: Float): Float {
         fun orient(px: Float, py: Float, qx: Float, qy: Float, rx: Float, ry: Float) =
             (qx - px) * (ry - py) - (qy - py) * (rx - px)
@@ -28,7 +27,6 @@ object Geo {
         )
     }
 
-    /** Ray-casting point in polygon. poly = x,y pairs */
     fun inPolygon(x: Float, y: Float, poly: FloatArray, n: Int): Boolean {
         var inside = false
         var j = n - 1
@@ -41,11 +39,6 @@ object Geo {
         return inside
     }
 
-    /**
-     * Detects a deliberate back-and-forth scribble gesture (GoodNotes 6 style scribble-to-erase).
-     * Uses double-angle axis coherence + dominant-axis alternating sweeps so cursive handwriting
-     * (连笔字) is never misclassified as a scribble.
-     */
     fun isScribble(pts: FloatArray, n: Int): Boolean {
         if (n < 18) return false
         var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
@@ -60,7 +53,6 @@ object Geo {
         val diag = hypot(maxX - minX, maxY - minY)
         if (diag < 16f || totalLen < diag * 4.6f) return false
 
-        // Subsample along path by adaptive step to ignore jitter and small character hooks
         val step = max(4.5f, diag * 0.11f)
         val sx = ArrayList<Float>(); val sy = ArrayList<Float>()
         sx.add(pts[0]); sy.add(pts[1])
@@ -72,7 +64,6 @@ object Geo {
         }
         if (sx.size < 7) return false
 
-        // Count sharp reversals (> ~136 deg) and compute undirected dominant-axis coherence
         var c2 = 0.0; var s2 = 0.0; var segLenSum = 0.0
         var reversals = 0
         for (i in 0 until sx.size - 1) {
@@ -95,11 +86,9 @@ object Geo {
         }
         if (reversals < 5 || segLenSum < 1e-3) return false
 
-        // Real scribbles oscillate along one dominant axis; cursive handwriting spans all angles
         val coherence = hypot(c2, s2) / segLenSum
         if (coherence < 0.62) return false
 
-        // Verify >= 5 full-amplitude alternating back-and-forth sweeps along dominant axis
         val domAngle = 0.5 * atan2(s2, c2)
         val axisX = cos(domAngle).toFloat()
         val axisY = sin(domAngle).toFloat()
@@ -139,7 +128,6 @@ object Geo {
     }
 }
 
-/** Simple shape recognition used by "draw and hold". Input / output are x,y,p triples. */
 object ShapeRecognizer {
 
     fun recognize(pts: FloatArray, n: Int): FloatArray? {
@@ -160,7 +148,6 @@ object ShapeRecognizer {
         val ex = pts[(n - 1) * 3]; val ey = pts[(n - 1) * 3 + 1]
         val closeDist = hypot(ex - sx, ey - sy)
 
-        // --- open: straight line?
         if (closeDist > diag * 0.35f) {
             var maxDev = 0f
             for (i in 0 until n) maxDev = max(maxDev, Geo.distToSeg(pts[i * 3], pts[i * 3 + 1], sx, sy, ex, ey))
@@ -170,17 +157,14 @@ object ShapeRecognizer {
             return null
         }
 
-        // --- closed shapes
         val poly = xy(pts, n)
         val simp = rdp(poly, diag * 0.08f)
         var corners = simp.size / 2
-        // drop closing vertex if near start
         var simpClosed = simp
         if (corners >= 2 && hypot(simp[0] - simp[simp.size - 2], simp[1] - simp[simp.size - 1]) < diag * 0.2f) {
             simpClosed = simp.copyOf(simp.size - 2); corners--
         }
 
-        // ellipse fit error
         val cx = (minX + maxX) / 2f; val cy = (minY + maxY) / 2f
         val a = max(1f, (maxX - minX) / 2f); val b = max(1f, (maxY - minY) / 2f)
         var err = 0f
@@ -192,14 +176,12 @@ object ShapeRecognizer {
 
         if (corners == 3 && err > 0.08f) return densify(simpClosed, true, pressure)
         if (corners == 4 && err > 0.07f) {
-            // near axis-aligned? snap to bounding rect
             if (isAxisAligned(simpClosed)) {
                 return densify(floatArrayOf(minX, minY, maxX, minY, maxX, maxY, minX, maxY), true, pressure)
             }
             return densify(simpClosed, true, pressure)
         }
         if (err < 0.16f) {
-            // circle if nearly round
             var ra = a; var rb = b
             if (abs(a - b) / max(a, b) < 0.15f) { ra = (a + b) / 2f; rb = ra }
             val m = 96
@@ -255,7 +237,6 @@ object ShapeRecognizer {
         return out.toFloatArray()
     }
 
-    /** Resample a polyline (x,y pairs) to x,y,p triples with ~2 unit spacing. */
     fun densify(poly: FloatArray, closed: Boolean, pressure: Float): FloatArray {
         val n = poly.size / 2
         val out = ArrayList<Float>()

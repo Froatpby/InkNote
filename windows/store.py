@@ -1,4 +1,3 @@
-"""One local store. Keys are scoped to a document, page and stable element."""
 
 import copy, shutil, hashlib, json, re, secrets, sqlite3, threading, time, zlib
 from pathlib import Path
@@ -67,7 +66,6 @@ def merge_doc(base, pc, tablet):
                     return pc, True
         if v is not None:
             out[key] = v
-    # A concurrent edit to a child of a removed page must not be orphaned.
     if any("/i/" in k and "/".join([k.split("/")[0], "p", k.split("/")[2]]) not in out for k in out):
         return pc, True
     return out, False
@@ -150,7 +148,6 @@ class Store:
             return list(self.db.execute("select seq,at,name from versions order by seq desc limit 200"))
 
     def backup(self):
-        """Keep seven independent daily manifests plus content-addressed attachments."""
         day = time.strftime("%Y-%m-%d")
         with self.archive_lock:
             if self.saved_day == day:
@@ -215,16 +212,12 @@ class Store:
             changed = {k for k, v in updated.items() if self.data.get(k) != v}
             changed.update(self.data.keys() - updated.keys())
             if changed:
-                # Publish only after SQLite commits. Unmodified records are
-                # already isolated from caller-owned mutable dictionaries.
                 next_data = self.data.copy()
                 for key in changed:
                     if key in updated:
                         next_data[key] = copy.deepcopy(updated[key])
                     else:
                         next_data.pop(key)
-                # During sync many documents can change together. Collect
-                # previous revisions in one pass over the library.
                 documents = {k.partition("/")[0] for k in changed}
                 versions = {d: {} for d in documents if d + "/e" in self.data}
                 if versions:

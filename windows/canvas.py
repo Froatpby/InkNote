@@ -1,4 +1,6 @@
 import base64, struct, json, copy
+from collections import OrderedDict
+from math import floor
 from PyQt5.QtWidgets import (
     QGraphicsView,
     QGraphicsScene,
@@ -8,7 +10,7 @@ from PyQt5.QtWidgets import (
     QGraphicsPathItem,
     QApplication,
 )
-from PyQt5.QtCore import Qt, QEvent, pyqtSignal, QPointF, QRectF, QBuffer, QByteArray, QIODevice
+from PyQt5.QtCore import Qt, QEvent, pyqtSignal, QPointF, QRectF, QBuffer, QByteArray, QIODevice, QTimer
 from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QFont, QPixmap, QImage, QPainterPath, QPolygonF, QTabletEvent
 import pypdfium2 as pdfium
 from store import uid
@@ -24,7 +26,6 @@ def signed(c):
 
 
 class InkLine:
-    """Keep completed midpoints separate from the provisional tip."""
 
     def __init__(self, start, pen, kind, tablet=False):
         self.pen = pen
@@ -50,8 +51,6 @@ class InkLine:
             self.curve = QPainterPath(mid)
 
     def path(self, exposed=None):
-        # Only rebuild the part under the paint event. Adjacent chunks meet
-        # at one midpoint, and translucent ink is still painted just once.
         path = QPainterPath()
         adjacent = False
         for box, curve in self.blocks:
@@ -79,7 +78,6 @@ class InkLine:
 
 
 def stored_ink_path(encoded):
-    """Rebuild the same midpoint curve without retaining live input samples."""
     points = struct.iter_unpack(">fff", base64.b64decode(encoded))
     first = next(points, None)
     path = QPainterPath()
@@ -103,7 +101,6 @@ def stored_ink_path(encoded):
 
 
 class DottedPaper(QGraphicsItem):
-    """Draw the visible rows without creating a scene item for every dot."""
 
     def __init__(self, paper):
         super().__init__()
@@ -171,8 +168,94 @@ class Box(TrackedPosition, QGraphicsTextItem):
         self.setTextInteractionFlags(Qt.NoTextInteraction)
 
 
+class SheetTiles:
+    side = 256
+    margin = 3
+    limit = 160
+
+    def __init__(self):
+        self.tiles = OrderedDict()
+        self.scale = 0
+
+    def clear(self):
+        self.tiles.clear()
+
+    def positions(self, area):
+        for y in range(floor(area.top() / self.side), floor(area.bottom() / self.side) + 1):
+            for x in range(floor(area.left() / self.side), floor(area.right() / self.side) + 1):
+                yield x * self.side, y * self.side
+
+    def draw(self, view, event):
+        ratio = view.viewport().devicePixelRatioF()
+        transform = view.viewportTransform()
+        scale = transform.m11() * ratio
+        preview = view.zoom_idle.isActive() and self.tiles and self.scale * .75 <= scale <= self.scale * 1.5
+        if scale != self.scale and not preview:
+            self.clear()
+            self.scale = scale
+        factor = scale / self.scale
+        dx, dy = round(transform.dx() * ratio), round(transform.dy() * ratio)
+        rect = event.rect()
+        area = QRectF((rect.x() * ratio - dx) / factor, (rect.y() * ratio - dy) / factor,
+                      rect.width() * ratio / factor, rect.height() * ratio / factor)
+        painter = QPainter(view.viewport())
+        painter.translate(dx / ratio, dy / ratio)
+        painter.scale(factor / ratio, factor / ratio)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, factor != 1)
+        for x, y in self.positions(area):
+            key = x, y
+            tile = self.tiles.get(key)
+            if tile is None:
+                edge = self.side + 2 * self.margin
+                tile = QPixmap(edge, edge)
+                if tile.isNull():
+                    painter.end()
+                    self.clear()
+                    return False
+                tile.fill(view.backgroundBrush().color())
+                bounds = QRectF((x - self.margin) / self.scale, (y - self.margin) / self.scale,
+                                edge / self.scale, edge / self.scale)
+                target = QPainter(tile)
+                target.setRenderHints(view.renderHints())
+                view.scene().render(target, QRectF(tile.rect()), bounds, Qt.IgnoreAspectRatio)
+                target.end()
+                self.tiles[key] = tile
+                if len(self.tiles) > self.limit:
+                    self.tiles.popitem(last=False)
+            else:
+                self.tiles.move_to_end(key)
+            painter.drawPixmap(x, y, tile, self.margin, self.margin, self.side, self.side)
+        if view.drawing is not None:
+            painter.setWorldTransform(transform)
+            painter.setRenderHints(view.renderHints())
+            view.drawForeground(painter, transform.inverted()[0].mapRect(QRectF(rect)))
+        painter.end()
+        return True
+
+    def append(self, item):
+        if not self.tiles or not item.isVisible():
+            return
+        path = item.path()
+        pen = item.pen()
+        bounds = path.controlPointRect()
+        pad = pen.widthF() * self.scale / 2 + 2
+        area = QRectF(bounds.topLeft() * self.scale, bounds.bottomRight() * self.scale)
+        area.adjust(-pad, -pad, pad, pad)
+        for (x, y), tile in self.tiles.items():
+            if not area.intersects(QRectF(x, y, self.side, self.side)):
+                continue
+            painter = QPainter(tile)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.translate(self.margin - x, self.margin - y)
+            painter.scale(self.scale, self.scale)
+            painter.setPen(pen)
+            painter.drawPath(path)
+            painter.end()
+
+
 class Sheet(QGraphicsView):
     mode_changed = pyqtSignal()
+    zoom_changed = pyqtSignal(float)
 
     def __init__(self, owner):
         super().__init__()
@@ -194,6 +277,22 @@ class Sheet(QGraphicsView):
         self.pathWidth = 2
         self.ink_widths = set()
         self.hairlines = set()
+        self.cache = SheetTiles()
+        self.scene().selectionChanged.connect(self.invalidate_cache)
+        self.zoom_idle = QTimer(self)
+        self.zoom_idle.setSingleShot(True)
+        self.zoom_idle.timeout.connect(self.viewport().update)
+
+    def invalidate_cache(self):
+        if self.cache.tiles:
+            self.cache.clear()
+            self.viewport().update()
+
+    def paintEvent(self, event):
+        if (len(self.objs) >= 512 and self.mode in ("pan", "pen", "hl")
+                and not self.scene().selectedItems() and self.cache.draw(self, event)):
+            return
+        super().paintEvent(event)
 
     def change(self, mode):
         if self.drawing is not None:
@@ -206,7 +305,10 @@ class Sheet(QGraphicsView):
                 focus.setTextInteractionFlags(Qt.NoTextInteraction)
             self.scene().setFocusItem(None)
             self.scene().clearSelection()
+        if mode in ("select", "text"):
+            self.invalidate_cache()
         self.mode = mode
+        self.setInteractive(mode != "pan")
         self.mode_changed.emit()
         self.setDragMode(
             self.ScrollHandDrag
@@ -226,9 +328,12 @@ class Sheet(QGraphicsView):
         background = color(self.page["bg"])
         if self.page["pdf"] < 0 and background == QColor(Qt.white) and self.owner.palette_name == "米白":
             background = QColor("#fbf8f0")
+        self.invalidate_cache()
         self.paper_item.setBrush(QBrush(background))
 
     def open(self, doc, pid, p, data, reset=True):
+        self.invalidate_cache()
+        self.zoom_idle.stop()
         self.objs = {}
         self.changed_keys.clear()
         self.ink_widths.clear()
@@ -307,15 +412,12 @@ class Sheet(QGraphicsView):
             self.resetTransform()
             self.scale(1.15, 1.15)
             if p.get("infinite"):
-                # The top of the virtual scene is far away from the tablet's
-                # writing area. Open around visible content, including negative x/y.
                 self.centerOn(content.center() if not content.isEmpty() else QPointF(w / 2, h / 2))
             else:
                 self.centerOn(w / 2, 0)
                 self.verticalScrollBar().setValue(self.verticalScrollBar().minimum())
 
     def include_content(self, bounds):
-        # Tablet notes may extend far outside the initial desktop scene.
         if self.page.get("infinite") and not bounds.isEmpty() and not self.paper.contains(bounds):
             self.paper |= bounds.adjusted(-2000, -2000, 2000, 2000)
             self.paper_item.setRect(self.paper)
@@ -346,20 +448,21 @@ class Sheet(QGraphicsView):
             if obj.isVisible() and self.page.get("infinite"):
                 self.include_content(obj.sceneBoundingRect())
         if removed or changed:
+            self.invalidate_cache()
             for i, k in enumerate(sorted(keys, key=lambda k: (data[k]["order"], k))):
                 self.objs[k][0].setZValue(i)
             self.next_order = max(self.next_order, len(keys))
         return True
 
     def update_ink_scale(self):
-        # A zero-width Qt pen stays one device pixel wide. Most zoom steps
-        # leave every width in the same group and need no scene updates.
+        self.zoom_changed.emit(self.transform().m11() * 100)
         zoom = self.transform().m11() * self.viewport().devicePixelRatioF()
         thin = {width for width in self.ink_widths if width * zoom < 1}
         changed = thin ^ self.hairlines
         self.hairlines = thin
         if not changed:
             return
+        self.invalidate_cache()
         for key, (obj, _) in self.objs.items():
             item = self.rendered[key]
             if item["t"] == "ink" and item.get("kind") != 2 and item["width"] in changed:
@@ -378,6 +481,29 @@ class Sheet(QGraphicsView):
     def resetTransform(self):
         super().resetTransform()
         self.update_ink_scale()
+
+    def set_zoom(self, value):
+        if self.drawing is not None or not self.prefix:
+            return
+        self.zoom_idle.stop()
+        center = self.mapToScene(self.viewport().rect().center())
+        if value == "fit":
+            bounds = self.paper
+            if self.page.get("infinite"):
+                bounds = QRectF()
+                for obj, _ in self.objs.values():
+                    if obj.isVisible():
+                        bounds |= obj.sceneBoundingRect()
+                if bounds.isEmpty():
+                    bounds = QRectF(0, 0, self.page["w"], self.page["h"])
+            center = bounds.center()
+            value = min((self.viewport().width() - 40) / max(1, bounds.width()),
+                        (self.viewport().height() - 40) / max(1, bounds.height()))
+            value = max(0.001, min(value, 4))
+        factor = value / self.transform().m11()
+        self.scale(factor, factor)
+        self.centerOn(center)
+        self.viewport().update()
 
     def mount(self, k, v, ink_path=None):
         self.next_order = max(self.next_order, v.get("order", 0) + 1)
@@ -439,6 +565,7 @@ class Sheet(QGraphicsView):
 
     def mark_changed(self, key, moving=False):
         if key in self.objs:
+            self.invalidate_cache()
             self.changed_keys.add(key)
             if not moving or not self.owner.pending:
                 self.owner.dirty()
@@ -446,8 +573,6 @@ class Sheet(QGraphicsView):
     def flush(self):
         if not self.prefix:
             return
-        # New ink is already in owner.data. Only moved items and text edits
-        # need a round trip through Qt, even on a very large canvas.
         for k in tuple(self.changed_keys):
             o, start = self.objs[k]
             v = self.owner.data.get(k)
@@ -491,7 +616,10 @@ class Sheet(QGraphicsView):
         obj = self.mount(k, v, ink_path)
         self.scene().clearSelection()
         if ink_path is None:
+            self.invalidate_cache()
             obj.setSelected(True)
+        else:
+            self.cache.append(obj)
         self.owner.dirty()
         return obj
 
@@ -528,7 +656,6 @@ class Sheet(QGraphicsView):
 
     def mouseDoubleClickEvent(self, event):
         if self.mode in ("pen", "hl") and event.button() == Qt.LeftButton:
-            # Qt sends a double-click instead of a second press for quick dots.
             self.mousePressEvent(event)
             return
         obj = self.itemAt(event.pos())
@@ -540,7 +667,6 @@ class Sheet(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def ink_position(self, event):
-        # mapToScene(QPoint) would quantize high-resolution input before zoom.
         return self.viewportTransform().inverted()[0].map(event.localPos())
 
     def drawForeground(self, painter, rect):
@@ -559,7 +685,6 @@ class Sheet(QGraphicsView):
         zoom = self.transform().m11()
         if not final and (point - last).manhattanLength() * zoom < 0.25:
             return
-        # Only the segment from the previous midpoint to the tip changes.
         start = line.curve.currentPosition()
         pad = line.pen.widthF() * 0.5 + 3 / zoom
         bounds = QRectF(start, last).normalized().adjusted(-pad, -pad, pad, pad)
@@ -570,6 +695,9 @@ class Sheet(QGraphicsView):
     def begin_ink(self, pt, tablet=False):
         if self.drawing is not None or not self.can_insert():
             return
+        if self.zoom_idle.isActive():
+            self.zoom_idle.stop()
+            self.viewport().update()
         c = QColor(self.ink)
         hl = self.mode == "hl"
         if hl:
@@ -599,14 +727,11 @@ class Sheet(QGraphicsView):
         )
 
     def event(self, event):
-        # Alt-Tab can transfer the release event to another window.
         if event.type() == QEvent.WindowDeactivate and self.drawing is not None:
             self.finish_ink()
         return super().event(event)
 
     def viewportEvent(self, event):
-        # A tablet's fractional coordinates and sample rate can be lost if
-        # Qt has to synthesize mouse events. Accept only strokes we handle.
         kind = event.type()
         if kind in (QEvent.TabletPress, QEvent.TabletMove, QEvent.TabletRelease):
             point = self.viewportTransform().inverted()[0].map(event.posF())
@@ -662,6 +787,7 @@ class Sheet(QGraphicsView):
             super().keyPressEvent(e)
             return
         if e.key() == Qt.Key_Delete:
+            self.invalidate_cache()
             for obj in self.scene().selectedItems():
                 key = obj.data(0)
                 if key:
@@ -686,8 +812,14 @@ class Sheet(QGraphicsView):
             e.accept()
             return
         if e.modifiers() & Qt.ControlModifier:
+            if not e.angleDelta().y():
+                e.ignore()
+                return
             f = 1.12 if e.angleDelta().y() > 0 else 1 / 1.12
-            if 0.12 < self.transform().m11() * f < 10:
+            if (f > 1 and self.transform().m11() * f < 10) or (f < 1 and self.transform().m11() * f > 0.12):
+                if self.cache.tiles:
+                    self.zoom_idle.start(140)
                 self.scale(f, f)
+            e.accept()
             return
         super().wheelEvent(e)

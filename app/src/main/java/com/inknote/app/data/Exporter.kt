@@ -25,7 +25,6 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 object Exporter {
-    /** Convert human page numbers to zero-based indexes in requested order. */
     internal fun parsePages(raw: String, count: Int): IntArray {
         val pages = linkedSetOf<Int>()
         for (part in raw.split(',', '，', '、')) {
@@ -71,10 +70,7 @@ object Exporter {
     }
 
     fun infiniteContentBounds(page: Page): android.graphics.RectF {
-        val b = android.graphics.RectF()
-        for (it in page.items) {
-            if (b.isEmpty) b.set(it.bounds) else b.union(it.bounds)
-        }
+        val b = PageRenderer.visibleContentBounds(page, cacheText = false)
         if (b.isEmpty) return android.graphics.RectF(0f, 0f, page.width, page.height)
         b.inset(-44f, -44f)
         if (b.width() < 400f) b.inset(-(400f - b.width()) / 2f, 0f)
@@ -82,7 +78,6 @@ object Exporter {
         return b
     }
 
-    /** Renders a single page into an ARGB_8888 bitmap at [targetWidthPx]. Call off UI thread. */
     fun renderPageBitmap(page: Page, dir: File?, pdf: PdfPages?, targetWidthPx: Int): Bitmap {
         val maxW = targetWidthPx.coerceIn(64, 4096)
         val maxH = 4096
@@ -121,15 +116,18 @@ object Exporter {
         return bmp
     }
 
-    /** Renders a cropped region [region] (in page coords) of [page] at crisp up-to-3x DPI into [outFile]. Call off UI thread. */
     fun renderCroppedRegionToFile(
         page: Page,
         region: android.graphics.RectF,
         dir: File?,
         pdf: PdfPages?,
         outFile: File,
+    ): Pair<Int, Int>? = renderCroppedRegionsToFile(listOf(page to region), dir, pdf, outFile)
+
+    internal fun renderCroppedRegionsToFile(
+        parts: List<Pair<Page, RectF>>, dir: File?, pdf: PdfPages?, outFile: File,
     ): Pair<Int, Int>? {
-        val bmp = renderCroppedRegion(page, region, dir, pdf) ?: return null
+        val bmp = renderCroppedRegions(parts, dir, pdf) ?: return null
         try {
             outFile.parentFile?.mkdirs()
             FileOutputStream(outFile).buffered().use { writePng(bmp, it) }
@@ -139,21 +137,59 @@ object Exporter {
         }
     }
 
-    /** Callers displaying a preview can own the pixels directly, without a
-     * temporary PNG, a second decode or a full-size intermediate thumbnail. */
     internal fun renderCroppedRegion(
         page: Page, region: android.graphics.RectF, dir: File?, pdf: PdfPages?,
         thumbnail: Boolean = false,
+    ): Bitmap? = renderCroppedRegions(listOf(page to region), dir, pdf, thumbnail)
+
+    internal fun renderCroppedRegions(
+        parts: List<Pair<Page, RectF>>, dir: File?, pdf: PdfPages?, thumbnail: Boolean = false,
     ): Bitmap? {
-        val rw = region.width()
-        val rh = region.height()
-        if (rw < 4f || rh < 4f || !rw.isFinite() || !rh.isFinite()) return null
+        if (parts.isEmpty()) return null
+        var rw = 0f
+        var rh = 0f
+        for ((_, rect) in parts) {
+            if (rect.width() < 4f || rect.height() < 4f) return null
+            rw = max(rw, rect.width())
+            rh += rect.height()
+        }
+        if (!rw.isFinite() || !rh.isFinite()) return null
         val maxScale = min(2000f / rw, 2200f / rh)
         var scale = min(3.0f, maxScale)
         if (rw * scale < 160f) scale = min(160f / rw, maxScale)
         if (thumbnail) scale *= 0.5f
         val outW = (rw * scale).roundToInt().coerceIn(16, 2000)
         val outH = (rh * scale).roundToInt().coerceIn(16, 2200)
+        if (outH < parts.size) return null
+        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        try {
+            val c = Canvas(bmp)
+            var top = 0
+            for ((i, part) in parts.withIndex()) {
+                val (page, region) = part
+                val remaining = parts.lastIndex - i
+                val height = if (remaining == 0) outH - top
+                    else (region.height() * scale).roundToInt().coerceIn(1, outH - top - remaining)
+                val width = if (parts.size == 1) outW else (region.width() * scale).roundToInt().coerceIn(1, outW)
+                c.save()
+                c.translate(0f, top.toFloat())
+                c.clipRect(0, 0, outW, height)
+                c.drawColor(page.bgColor)
+                c.clipRect(0, 0, width, height)
+                drawCrop(c, page, region, dir, pdf, scale, width, height)
+                c.restore()
+                top += height
+            }
+            return bmp
+        } catch (failure: Throwable) {
+            bmp.recycle()
+            throw failure
+        }
+    }
+
+    private fun drawCrop(
+        c: Canvas, page: Page, region: RectF, dir: File?, pdf: PdfPages?, scale: Float, outW: Int, outH: Int,
+    ) {
         val tile = if (!page.isInfinite && page.pdfIndex >= 0) {
             val paper = RectF(page.marginLeft, page.marginTop, page.width - page.marginRight, page.height - page.marginBottom)
             val clip = RectF(region)
@@ -165,16 +201,7 @@ object Exporter {
             pdf?.renderSoftware(page.pdfIndex, width, it)
                 ?: throw java.io.IOException("无法读取第 ${page.pdfIndex + 1} 页 PDF 背景")
         }
-        val bmp = try {
-            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        } catch (failure: Throwable) {
-            pdfBmp?.recycle()
-            throw failure
-        }
         try {
-            val c = Canvas(bmp)
-            c.drawColor(page.bgColor)
-            c.save()
             c.scale(scale, scale)
             c.translate(-region.left, -region.top)
             if (page.isInfinite) {
@@ -183,23 +210,25 @@ object Exporter {
                 PageRenderer.drawBackground(c, page, pdfBmp, pdfArea = tile?.area)
                 PageRenderer.drawInfiniteItems(c, page, region, dir, null, forExport = true)
             }
-            c.restore()
-            return bmp
-        } catch (failure: Throwable) {
-            bmp.recycle()
-            throw failure
         } finally {
             pdfBmp?.recycle()
         }
     }
 
-    /** Saves a crisp cover thumbnail (page 0) for the bookshelf. Call off UI thread. */
-    fun saveCover(nbId: String, firstPage: Page, dir: File, pdfFile: File? = null) {
+    internal fun renderCover(firstPage: Page, dir: File, pdfFile: File?): Bitmap {
         val localPdf = if (firstPage.pdfIndex >= 0 && pdfFile != null && pdfFile.exists()) {
             try { PdfPages(pdfFile) } catch (_: Exception) { null }
         } else null
+        return try {
+            renderPageBitmap(firstPage, dir, localPdf, 420)
+        } finally {
+            localPdf?.close()
+        }
+    }
+
+    fun saveCover(nbId: String, firstPage: Page, dir: File, pdfFile: File? = null) {
         try {
-            val bmp = renderPageBitmap(firstPage, dir, localPdf, 420)
+            val bmp = renderCover(firstPage, dir, pdfFile)
             val pngBytes = try {
                 java.io.ByteArrayOutputStream(32 * 1024).also {
                     writePng(bmp, it)
@@ -210,14 +239,15 @@ object Exporter {
             Repo.writeCoverIfPresent(nbId, pngBytes)
         } catch (e: Exception) {
             android.util.Log.w("InkNote", "无法更新笔记封面：$nbId", e)
-        } finally {
-            localPdf?.close()
         }
     }
 
-    /** Exports [pages] to a vector+high-DPI PDF into [out]. Call off UI thread. */
-    fun exportPdf(pages: List<Page>, dir: File?, pdf: PdfPages?, out: OutputStream) {
+    fun exportPdf(pages: List<Page>, dir: File?, source: File?, out: OutputStream) {
         if (pages.isEmpty()) throw IllegalStateException("文档没有任何页面")
+        if (pages.any { it.pdfIndex >= 0 }) {
+            PdfExport.write(pages, dir, source ?: throw java.io.IOException("找不到 PDF 原文件"), out)
+            return
+        }
         val doc = PdfDocument()
         try {
             pages.forEachIndexed { idx, page ->
@@ -242,12 +272,10 @@ object Exporter {
                 val pw = ceil(page.width).toInt().coerceAtLeast(100)
                 val ph = ceil(page.height).toInt().coerceAtLeast(100)
                 val info = PdfDocument.PageInfo.Builder(pw, ph, idx + 1).create()
-                val pdfBmp = renderPdfBackground(page, pdf, (pw * 2.5f).roundToInt().coerceAtMost(2400))
                 val pdfPage = doc.startPage(info)
                 try {
-                    PageRenderer.drawPage(pdfPage.canvas, page, pdfBmp, dir, forExport = true)
+                    PageRenderer.drawPage(pdfPage.canvas, page, null, dir, forExport = true)
                 } finally {
-                    pdfBmp?.recycle()
                     doc.finishPage(pdfPage)
                 }
             }
@@ -257,9 +285,9 @@ object Exporter {
         }
     }
 
-    fun exportPdfToFile(ctx: Context, title: String, pages: List<Page>, dir: File?, pdf: PdfPages?): File {
+    fun exportPdfToFile(ctx: Context, title: String, pages: List<Page>, dir: File?, source: File?): File {
         val file = File(exportDir(ctx), safeFileName(title, "pdf"))
-        FileOutputStream(file).use { exportPdf(pages, dir, pdf, it) }
+        FileOutputStream(file).use { exportPdf(pages, dir, source, it) }
         return file
     }
 
@@ -274,24 +302,17 @@ object Exporter {
         return file
     }
 
-    /** Exports a Notebook by ID directly from storage (for Library menu). Call off UI thread. */
     fun exportNotebookPdfById(ctx: Context, nbId: String): File? {
         val nb = Repo.loadNotebook(nbId) ?: return null
         val dir = Repo.notebookDir(nbId)
         val pdfFile = nb.pdfFile?.let { File(dir, it) }?.takeIf { it.exists() }
-        val pdf = pdfFile?.let { try { PdfPages(it) } catch (_: Exception) { null } }
-        return try {
-            exportPdfToFile(ctx, nb.title, nb.pages, dir, pdf)
-        } finally {
-            pdf?.close()
-        }
+        return exportPdfToFile(ctx, nb.title, nb.pages, dir, pdfFile)
     }
 
-    /** Renders formatted Markdown (CharSequence from Markwon) into a multi-page A4 PDF file. */
     fun exportMarkdownToPdf(rendered: CharSequence, outFile: File, density: Float = 1f) {
         val d = density.coerceIn(0.5f, 5f)
-        val pw = Page.A4_W.toInt() // 595
-        val ph = Page.A4_H.toInt() // 842
+        val pw = Page.A4_W.toInt()
+        val ph = Page.A4_H.toInt()
         val marginX = 48
         val marginY = 52
         val contentW = ((pw - marginX * 2) * d).roundToInt()

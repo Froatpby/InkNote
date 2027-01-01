@@ -72,6 +72,64 @@ class CanvasFollowTest {
         assertEquals(ratio, zoomRatio(), 0.001f)
     }
 
+    @Test fun fastBoardPanAndPinchIncludeCoordinatesOnlyDeliveredAtLift() {
+        val view = canvas(true)
+        view.stylusOnlyOverride = true
+        val anchor = InkCanvasView.Selection(0,listOf(TextItem("a",10f,10f,80f,24f,Color.BLACK)))
+        val before = view.selectionScreenRect(anchor)
+        view.input(MotionEvent.ACTION_DOWN, 160f, pen = false)
+        view.input(MotionEvent.ACTION_UP, 320f, pen = false)
+        assertEquals(before.left + 160,view.selectionScreenRect(anchor).left,.001f)
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        view.input(MotionEvent.ACTION_DOWN,400f,pen=false)
+        view.input(MotionEvent.ACTION_POINTER_DOWN or second,400f,600f,pen=false)
+        view.input(MotionEvent.ACTION_POINTER_UP or second,450f,550f,pen=false)
+        view.input(MotionEvent.ACTION_UP,450f,pen=false)
+        assertEquals(.5f,view.zoomRatio(),.001f)
+    }
+
+    @Test fun pinchStartingOutsideCropKeepsTheOriginalSourceRegion() {
+        for (board in listOf(false,true)) {
+            val view = canvas(board)
+            val captures = mutableListOf<RectF>()
+            view.cropCaptureMode = true
+            view.listener = object : InkCanvasView.Listener {
+                override fun onCropCaptured(pageIndex: Int, pageRect: RectF) { captures.add(pageRect) }
+            }
+            repeat(2) {
+                view.input(MotionEvent.ACTION_DOWN,510f,pen=false,row=390f)
+                view.input(MotionEvent.ACTION_UP,660f,pen=false,row=590f)
+                if (it == 1) view.pinchZoom(2f)
+                assertTrue(view.confirmCropCapture())
+            }
+            val a = captures.first()
+            val b = captures.last()
+            assertEquals(a.left,b.left,.01f)
+            assertEquals(a.top,b.top,.01f)
+            assertEquals(a.right,b.right,.01f)
+            assertEquals(a.bottom,b.bottom,.01f)
+        }
+    }
+
+    @Test fun flingingOnDistantPartOfBoardDoesNotReturnToOrigin() {
+        val view = canvas(true)
+        view.stylusOnlyOverride = true
+        val page = view.notebook!!.pages.single()
+        val note = TextItem("test",900000f,-900000f,120f,20f,Color.BLACK)
+        val anchor = InkCanvasView.Selection(0,listOf(note))
+        view.focusPage(page.id,note.bounds)
+        view.input(MotionEvent.ACTION_DOWN,350f,pen=false)
+        view.input(MotionEvent.ACTION_MOVE,385f,pen=false)
+        view.input(MotionEvent.ACTION_MOVE,420f,pen=false)
+        view.input(MotionEvent.ACTION_UP,455f,pen=false)
+        val before = view.selectionScreenRect(anchor)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(5))
+        view.computeScroll()
+        val after = view.selectionScreenRect(anchor)
+        assertTrue("fling should move a short way: $before to $after",after.left - before.left in 1f..3000f)
+        assertEquals(before.top,after.top,.25f)
+    }
+
     @Test fun fingerStabilizationAndSubpixelLiftAreIndependentOfZoomAndWidth() {
         Prefs.stylusOnly = false
         for (infinite in listOf(false, true)) {
@@ -92,7 +150,7 @@ class CanvasFollowTest {
                         val stroke = page.items.last() as Stroke
                         assertEquals(kind, stroke.kind)
                         assertEquals(width, stroke.width, 0f)
-                        assertTrue(stroke.constantWidth)
+                        assertEquals(kind != StrokeKind.BRUSH, stroke.constantWidth)
                         assertEquals(4, stroke.count)
                         val pts = stroke.points
                         assertEquals(20.125f, (pts[9] - pts[0]) * view.scale, 0.003f)
@@ -267,7 +325,6 @@ class CanvasFollowTest {
     }
 
     @Test fun liftAlwaysSeparatesRapidAdjacentUnderlinesByDefault() {
-        // Simulate an upgrade with the former repair switch explicitly enabled.
         App.instance.getSharedPreferences("prefs", 0).edit().putBoolean("repairTouchGaps", true).apply()
         assertFalse(Prefs.joinSeparateTouches)
         Prefs.stylusOnly = false
@@ -280,7 +337,7 @@ class CanvasFollowTest {
                 view.strokeWidth[0] = width
                 view.touchLine(416f, 490f, 145f)
                 val first = page.items.single()
-                time -= 15 // New DOWN one millisecond after UP, aligned and nearby.
+                time -= 15
                 view.touchLine(498f, 560f, 145f)
                 assertEquals(2, page.items.size)
                 view.undoAction()
@@ -379,9 +436,9 @@ class CanvasFollowTest {
         val view = canvas()
         val firstPage = view.notebook!!.pages.single()
         view.touchLine(401f, 449f)
-        view.touchLine(479f, 524f) // 30 px = 15 dp
+        view.touchLine(479f, 524f)
         assertEquals(1, firstPage.items.size)
-        view.touchLine(564f, 610f) // 40 px = 20 dp
+        view.touchLine(564f, 610f)
         assertEquals(2, firstPage.items.size)
         val other = Page(width = 1000f, height = 1000f)
         view.setDocument(Notebook("second", "另一本", arrayListOf(other)), view.context.cacheDir, null)
@@ -404,12 +461,12 @@ class CanvasFollowTest {
             view.undoAction()
             assertSame(original, page.items.single())
         }
-        separate { touchLine(410f, 462f, 510f) } // 二
-        separate { touchLine(458f, 488f, 507f) } // lateral displacement
-        separate { touchLine(459f, 424f) } // reversal
-        separate { touchLine(458f, 458f) } // dot
-        separate { touchLine(458f, 459.5f) } // tiny dash
-        separate { touchLine(492f, 520f) } // too far
+        separate { touchLine(410f, 462f, 510f) }
+        separate { touchLine(458f, 488f, 507f) }
+        separate { touchLine(459f, 424f) }
+        separate { touchLine(458f, 458f) }
+        separate { touchLine(458f, 459.5f) }
+        separate { touchLine(492f, 520f) }
         separate { time += 100; touchLine(458f, 490f) }
         separate {
             input(MotionEvent.ACTION_DOWN, 458f, pen = false)
@@ -618,6 +675,68 @@ class CanvasFollowTest {
         frame.recycle()
     }
 
+    @Test @Config(qualifiers = "w1000dp-h1000dp-land-mdpi")
+    fun pausingAtACornerLetsEveryPenContinueOrAcceptTheShapeOnLift() {
+        val host = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        val view = canvas(infinite = true)
+        host.get().setContentView(view)
+        val looper = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        looper.idle()
+        view.stylusOnlyOverride = false
+        Prefs.holdToShape = true
+        val page = view.notebook!!.pages.single()
+        fun pause(pen: Boolean) {
+            view.input(MotionEvent.ACTION_DOWN, 300f, pen = pen, force = .2f)
+            view.input(MotionEvent.ACTION_MOVE, 330f, pen = pen, row = 502f, force = .4f)
+            view.input(MotionEvent.ACTION_MOVE, 360f, pen = pen, force = .7f)
+            view.input(MotionEvent.ACTION_MOVE, 390f, pen = pen, force = .92f)
+            looper.idleFor(720, java.util.concurrent.TimeUnit.MILLISECONDS)
+            time += 720L
+        }
+        try {
+            for (kind in StrokeKind.entries) {
+                view.tool = kind.tool
+                pause(true)
+                view.input(MotionEvent.ACTION_UP, 391f, row = 500f)
+                val line = page.items.last() as Stroke
+                assertTrue("$kind should snap on a stationary lift", line.count > 5)
+                assertTrue(line.constantWidth)
+                assertTrue((1 until line.count).all { line.points[it * 3 + 1] == line.points[1] })
+                for (pen in listOf(true, false)) {
+                    val oldSize = page.items.size
+                    pause(pen)
+                    if (pen) view.input(MotionEvent.ACTION_MOVE, 390f, row = 530f)
+                    view.input(MotionEvent.ACTION_UP, 390f, row = 555f, pen = pen)
+                    assertEquals(oldSize + 1, page.items.size)
+                    val s = page.items.last() as Stroke
+                    assertEquals(kind, s.kind)
+                    assertEquals(if (pen) 6 else 5, s.count)
+                    assertEquals(PenFeel(kind).tip, s.tip)
+                    if (pen) assertEquals(.2f, s.points[2], 0f)
+                    assertEquals(55f, (s.points[s.points.size - 2] - s.points[1]) * view.scale, .001f)
+                    assertTrue(s.points[4] > s.points[1])
+                    view.undoAction()
+                    assertEquals(oldSize, page.items.size)
+                }
+            }
+            view.tool = Tool.PEN
+            pause(true)
+            val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+            val pt = MotionEvent.PointerCoords().apply { x = 390f; y = 540f; pressure = .8f }
+            val batch = MotionEvent.obtain(down, time + 4, MotionEvent.ACTION_MOVE, 1, arrayOf(props), arrayOf(pt),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+            pt.y = 500f
+            batch.addBatch(time + 8, arrayOf(pt), 0)
+            try { view.onTouchEvent(batch) } finally { batch.recycle() }
+            view.input(MotionEvent.ACTION_UP, 390f)
+            val retrace = page.items.last() as Stroke
+            assertEquals(6, retrace.count)
+            assertEquals(40f, (retrace.points[13] - retrace.points[1]) * view.scale, .001f)
+        } finally {
+            host.pause().stop().destroy()
+        }
+    }
+
     @Test fun pressureAndHistorySurviveBatchedInputAndLift() {
         checkPressureAndHistory(PenFeel(StrokeKind.PEN))
     }
@@ -669,6 +788,56 @@ class CanvasFollowTest {
         for (zoom in listOf(.5f, 2f, 6f)) for (width in listOf(.5f, 10f)) {
             assertArrayEquals(force, write(zoom, width, 90), 0f)
         }
+    }
+
+    @Test fun defaultFilterReducesRepeatedSidewaysAndPressureJitterWithoutTrailingThePen() {
+        val v = canvas()
+        fun line(): FloatArray {
+            v.input(MotionEvent.ACTION_DOWN, 320f, force = .5f)
+            for (i in 1..40) {
+                val sign = if (i % 2 == 0) 1 else -1
+                v.input(MotionEvent.ACTION_MOVE, 320f + i * 4f, row = 500f + sign * .55f, force = .5f + sign * .1f)
+            }
+            v.input(MotionEvent.ACTION_UP, 484f)
+            return (v.notebook!!.pages.single().items.last() as Stroke).points
+        }
+        val filtered = line()
+        PenFeel.save(listOf(PenFeel(StrokeKind.PEN, penSmooth = 0)))
+        val raw = line()
+        fun deviation(points: FloatArray, channel: Int) =
+            (1..40).sumOf { kotlin.math.abs(points[it * 3 + channel] - points[channel]).toDouble() }
+        assertTrue(deviation(filtered, 1) < deviation(raw, 1) * .65)
+        assertTrue(deviation(filtered, 2) < deviation(raw, 2) * .9)
+        assertEquals(raw.size, filtered.size)
+        assertEquals(raw.take(3), filtered.take(3))
+        assertEquals(raw.takeLast(3), filtered.takeLast(3))
+    }
+
+    @Test fun slowStylusNoiseIsReducedButTightCornersReversalsAndPressureRampsAreKept() {
+        val view = canvas()
+        fun mark(x: Float, y: Float, pressure: Float): FloatArray {
+            view.input(MotionEvent.ACTION_DOWN, 400f, row = 400f, force = .3f)
+            view.input(MotionEvent.ACTION_MOVE, 402f, row = 400.5f, force = .8f)
+            view.input(MotionEvent.ACTION_MOVE, x, row = y, force = pressure)
+            view.input(MotionEvent.ACTION_UP, x, row = y, force = 0f)
+            return (view.notebook!!.pages.single().items.last() as Stroke).points
+        }
+        val line = mark(404f, 400f, .3f)
+        assertTrue((line[4] - line[1]) * view.scale in .25f.. .46f)
+        assertTrue(line[5] in .5f.. .75f)
+        assertEquals(.3f, line[2], 0f)
+        assertEquals(.3f, line[8], 0f)
+        assertEquals(4f, (line[6] - line[0]) * view.scale, .001f)
+        assertEquals(line[1], line[7], .001f)
+        for (point in listOf(mark(401.5f, 402.5f, 1f), mark(400f, 400f, 1f))) {
+            assertEquals(2f, (point[3] - point[0]) * view.scale, .001f)
+            assertEquals(.5f, (point[4] - point[1]) * view.scale, .001f)
+            assertEquals(.8f, point[5], 0f)
+        }
+        PenFeel.save(listOf(PenFeel(StrokeKind.PEN, penSmooth = 0)))
+        val raw = mark(404f, 400f, .3f)
+        assertEquals(.5f, (raw[4] - raw[1]) * view.scale, .001f)
+        assertEquals(.8f, raw[5], 0f)
     }
 
     @Test fun stylusSmoothingKeepsTheEndpointsAndCanBeDisabled() {
@@ -759,6 +928,194 @@ class CanvasFollowTest {
         verify(original)
     }
 
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun sizingMixedTextKeepsInkIdsAndMetadataAndReflowsTheSelection() {
+        val v = canvas(true)
+        val p = v.notebook!!.pages.single()
+        p.layerState = """{"current":"work","layers":{"work":{},"base":{}}}"""
+        val first = TextItem("换行测试换行测试", 10f, 10f, 110f, 13f, Color.RED)
+        first.meta = """{"question":"内容"}"""
+        val second = TextItem("另一段文字", 160f, 20f, 95f, 18f, Color.BLUE)
+        val ink = Stroke(StrokeKind.PEN, Color.BLACK, 2f, floatArrayOf(15f,20f,.4f,22f,36f,.8f))
+        InkCanvasView.clipboard = listOf(first, ink, second)
+        try { assertTrue(v.paste(0, 200f, 240f)) } finally { InkCanvasView.clearClipboard() }
+        val before = p.items.toList()
+        val originalBounds = RectF(v.selection!!.bounds)
+        val edit = v.beginSizing()!!
+        assertTrue(edit.isText && edit.mixedSizes)
+        v.previewSizing(edit, 18f)
+        v.previewSizing(edit, 36f)
+        assertEquals(before, p.items)
+        v.finishSizing(edit, true)
+        assertSame(before[1], p.items[1])
+        assertEquals(before.map { it.uid }, p.items.map { it.uid })
+        assertEquals(first.meta, p.items.first().meta)
+        for (i in listOf(0, 2)) {
+            val old = before[i] as TextItem
+            val item = p.items[i] as TextItem
+            assertEquals(36f, item.fontSize, 0f)
+            assertEquals(old.color, item.color)
+            assertEquals(old.boxWidth, item.boxWidth, 0f)
+            assertEquals(old.layer, item.layer)
+            assertEquals(old.x, item.x, 0f)
+            assertEquals(old.y, item.y, 0f)
+            assertNotNull(item.cachedLayout)
+        }
+        assertTrue(v.selection!!.bounds.height() > originalBounds.height())
+        v.undoAction()
+        assertEquals(before, p.items)
+    }
+
+    private fun InkCanvasView.pasteInk(vararg strokes: Stroke) {
+        InkCanvasView.clipboard = strokes.toList()
+        try { assertTrue(paste(0, 120f, 60f)) } finally { InkCanvasView.clearClipboard() }
+    }
+
+    @Test fun sizingInkSetsOneAbsoluteWidthAndPreservesGeometryAndPressure() {
+        val v = canvas()
+        val page = v.notebook!!.pages.single()
+        page.layerState = """{"current":"work","layers":{"work":{},"base":{}}}"""
+        val pen = Stroke(StrokeKind.PEN, Color.BLACK, .7f, floatArrayOf(10f,20f,.4f,35f,25f,.8f,60f,30f,.9f))
+        pen.meta = com.inknote.app.model.StrokeTip(30, 90).metadata
+        pen.layer = "work"
+        val pencil = Stroke(StrokeKind.PENCIL, Color.BLUE, 2.4f, floatArrayOf(30f,60f,.3f,90f,70f,.6f))
+        pencil.meta = """{"wrongQuestion":{"question":"连续性"}}"""
+        v.pasteInk(pen, pencil)
+        val before = page.items.map { it as Stroke }
+        val points = before.map { it.points.copyOf() }
+        val version = page.version
+        val edit = v.beginSizing()!!
+        assertFalse(edit.isText)
+        assertTrue(edit.mixedSizes)
+        v.previewSizing(edit, .7f)
+        v.previewSizing(edit, 1.5f)
+        assertEquals(before, page.items)
+        assertEquals(version, page.version)
+        v.finishSizing(edit, true)
+        val after = v.selection!!.items.map { it as Stroke }
+        assertEquals(after, page.items)
+        assertEquals(version + 1, page.version)
+        assertEquals(before.map { it.uid }, after.map { it.uid })
+        for (i in before.indices) {
+            val old = before[i]
+            val changed = after[i]
+            assertEquals(1.5f, changed.width, 0f)
+            assertSame(old.points, changed.points)
+            assertArrayEquals(points[i], changed.points, 0f)
+            assertEquals(old.color, changed.color)
+            assertEquals(old.kind, changed.kind)
+            assertEquals(old.layer, changed.layer)
+            assertEquals(old.meta, changed.meta)
+            assertEquals(old.tip, changed.tip)
+        }
+        v.undoAction()
+        assertEquals(before, page.items)
+        assertEquals(listOf(.7f, 2.4f), before.map { it.width })
+        v.redoAction()
+        assertEquals(after, page.items)
+    }
+
+    @Test fun sizingNewPensKeepsNibAndPressureAcrossWideAndFineWidths() {
+        for (kind in listOf(StrokeKind.BRUSH, StrokeKind.CHISEL, StrokeKind.DASHED)) {
+            val v = canvas()
+            val points = floatArrayOf(12f, 17f, .2f, 27f, 40f, .9f, 82f, 41f, .3f)
+            val mark = Stroke(kind, Color.BLUE, kind.defaultWidths[2], points)
+            mark.meta = PenFeel(kind).tip.metadata
+            v.pasteInk(mark)
+            for (width in listOf(kind.maxWidth, .7f, 1.5f)) {
+                val edit = v.beginSizing()!!
+                assertEquals(kind.maxWidth, edit.maximum, 0f)
+                v.previewSizing(edit, width)
+                v.finishSizing(edit, true)
+                val stroke = v.notebook!!.pages.single().items.single() as Stroke
+                assertEquals(width, stroke.width, 0f)
+                assertEquals(kind, stroke.kind)
+                assertEquals(mark.tip, stroke.tip)
+                assertEquals(.9f, stroke.points[5], 0f)
+            }
+        }
+    }
+
+    @Test fun cancellingOrReturningToOriginalInkWidthDoesNotCreateAnEdit() {
+        val v = canvas(true)
+        v.pasteInk(Stroke(StrokeKind.BALLPOINT, Color.BLACK, .7f, floatArrayOf(12f,17f,1f)))
+        val page = v.notebook!!.pages.single()
+        val original = page.items.single()
+        val version = page.version
+        for (apply in listOf(false, true)) {
+            val edit = v.beginSizing()!!
+            assertFalse(edit.mixedSizes)
+            v.previewSizing(edit, 1.5f)
+            if (apply) v.previewSizing(edit, .7f)
+            v.finishSizing(edit, apply)
+            assertSame(original, page.items.single())
+            assertEquals(version, page.version)
+        }
+        v.undoAction()
+        assertTrue(page.items.isEmpty())
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun previewOfWiderInkRebuildsPressureOutlineAndMatchesCommittedStroke() {
+        val v = canvas()
+        v.pasteInk(Stroke(StrokeKind.PEN, Color.BLACK, .7f,
+            floatArrayOf(0f,10f,.2f,40f,18f,.6f,80f,14f,1f,140f,20f,.35f)))
+        val page = v.notebook!!.pages.single()
+        val old = page.items.single() as Stroke
+        val minimum = PageRenderer.minimumScreenWidth(1f)
+        val preview = Bitmap.createBitmap(240, 120, Bitmap.Config.ARGB_8888)
+        val expected = Bitmap.createBitmap(240, 120, Bitmap.Config.ARGB_8888)
+        try {
+            PageRenderer.drawStroke(Canvas(expected), old, minInkWidth = minimum)
+            val oldPath = StrokeBuilder.pathFor(old, minimum)
+            val edit = v.beginSizing()!!
+            assertEquals(.7f, edit.initial, 0f)
+            v.previewSizing(edit, 1.5f)
+            edit.draw(Canvas(preview), 1f)
+            assertFalse(preview.sameAs(expected))
+            v.previewSizing(edit, 4.5f)
+            preview.eraseColor(Color.TRANSPARENT)
+            val frame = edit.draw(Canvas(preview), 1f)
+            assertSame(old, page.items.single())
+            val fresh = Stroke(old.kind, old.color, 4.5f, old.points)
+            expected.eraseColor(Color.TRANSPARENT)
+            PageRenderer.drawStroke(Canvas(expected), fresh, minInkWidth = minimum)
+            assertTrue(expected.sameAs(preview))
+            assertEquals(fresh.bounds, frame)
+            val previewed = edit.applyTo(old)
+            v.finishSizing(edit, true)
+            val committed = page.items.single() as Stroke
+            assertSame(previewed, committed)
+            assertNotSame(oldPath, StrokeBuilder.pathFor(committed, minimum))
+            expected.eraseColor(Color.TRANSPARENT)
+            PageRenderer.drawStroke(Canvas(expected), committed, minInkWidth = minimum)
+            assertTrue(expected.sameAs(preview))
+        } finally {
+            expected.recycle()
+            preview.recycle()
+        }
+    }
+
+    @Test fun staleLockedAndReadOnlySelectionsCannotCommitASizePreview() {
+        for (state in listOf("readOnly", "locked", "deselected", "replaced")) {
+            val v = canvas()
+            v.pasteText("内容", 16f, Color.RED)
+            val page = v.notebook!!.pages.first()
+            val edit = v.beginSizing()!!
+            v.previewSizing(edit, 32f)
+            when (state) {
+                "readOnly" -> v.readOnly = true
+                "locked" -> page.layerState = """{"layers":{"base":{"locked":true}}}"""
+                "deselected" -> v.clearSelection()
+                else -> page.items[0] = TextItem("更新", 12f, 10f, 90f, 17f, Color.BLUE)
+            }
+            val previous = page.items.single()
+            v.finishSizing(edit, true)
+            assertSame(previous, page.items.single())
+            if (state != "replaced") assertNull(v.beginSizing())
+        }
+    }
+
     @Test fun recolorLargeSelectionPreservesOrderVisibilityAndUndo() {
         val view = canvas(true)
         val page = view.notebook!!.pages.single()
@@ -816,7 +1173,6 @@ class CanvasFollowTest {
         assertFalse(view.undo.canRedo)
     }
 
-    // A tap at the previous tip should land on the same document point after panning.
     private fun InkCanvasView.write(left: Boolean = false): Float {
         fun at(x: Float) = if (left) 1000f - x else x
         input(MotionEvent.ACTION_DOWN, at(900f))
@@ -926,7 +1282,7 @@ class CanvasFollowTest {
     @Test fun followsStylusOnZoomedPageInBothDirections() {
         val view = canvas()
         assertEquals(80f, view.write(), 0.001f)
-        time += 600 // Wait past the 550 ms palm rejection interval after pen-up.
+        time += 600
         view.pinchZoom()
         val right = view.write()
         assertTrue(right > 80f && right <= 81.29f)
@@ -948,6 +1304,7 @@ class CanvasFollowTest {
     }
 
     @Test fun penWobblePreservesInkWithoutScrolling() {
+        PenFeel.save(listOf(PenFeel(StrokeKind.PEN, penSmooth = 0)))
         val view = canvas(infinite = true)
         view.input(MotionEvent.ACTION_DOWN, 980f)
         for (i in 1..30) {

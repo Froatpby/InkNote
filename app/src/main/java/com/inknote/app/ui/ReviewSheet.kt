@@ -19,7 +19,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** The original, reusable masks and this round's responses never share an editable layer. */
 internal object ReviewSheet {
     private const val MASK = "mask"
     private const val ANSWER = "answer"
@@ -48,7 +47,6 @@ internal object ReviewSheet {
             val asset=card.preview?.takeIf { members==null && it.isFile }
             val file=File(dir,"front.png")
             val book=if(asset!=null) {
-                // The crop is already the finished front. Keep its original resolution.
                 Versions.linkOrCopy(asset,file)
                 null
             } else {
@@ -60,13 +58,13 @@ internal object ReviewSheet {
             val bitmap=checkNotNull(ImageCache.get(file)) { "未能加载题面" }
             val height=560f*bitmap.height/bitmap.width
             val rect=RectF(18f,18f,578f,18f+height)
-            val page=Page(template=Template.BLANK,width=596f,height=maxOf(235f,height+70f))
+            val space=if(card.data.has("exerciseKey")) 270f else 70f
+            val page=Page(template=Template.BLANK,width=596f,height=maxOf(235f,height+space))
             page.items.add(ImageItem(file.name,rect))
             if(book!=null) {
                 val source=checkNotNull(book.pages.find { it.id==card.page }) { "来源页已移除" }
                 val ids=hashSetOf(card.item)
                 if(members!=null) for(i in 0 until members.length()) ids.add(members.optString(i))
-                // Preserve the reveal behavior of legacy cards made directly from memory tape.
                 if(source.items.any { it is TapeItem && it.uid in ids }) {
                     val back=checkNotNull(Study.picture(card,true,true,book))
                     val backFile=File(dir,"back.png")
@@ -89,19 +87,59 @@ internal object ReviewSheet {
         }
     }
 
-    fun open(a:Activity,card:Study.Card,index:Int,count:Int,next:()->Unit) {
-        val dir=File(a.cacheDir,"review_"+newId())
-        a.prepare("正在打开复习卡片…",{ prepare(card,dir) }) { page ->
-            present(a,card,page,dir,index,count,next)
+    internal fun interval(data:JSONObject, grade:Int):Int {
+        val days=data.optInt("interval",1).coerceIn(1,365)
+        return when(grade) {
+            0 -> 0
+            1 -> 1
+            2 -> minOf(365,days*2)
+            3 -> minOf(365,days*4)
+            else -> error("无效的掌握程度")
         }
     }
 
-    private fun present(a:Activity,card:Study.Card,page:Page,dir:File,index:Int,count:Int,next:()->Unit) {
+    internal fun grade(data:JSONObject, grade:Int, now:Long) {
+        val days=interval(data,grade)
+        data.put("interval",days).put("due",now+if(days==0) 600000L else days*86400000L)
+            .put("lastGrade",grade).put("lastReviewedAt",now)
+    }
+
+    internal class Draft(val answers:List<PageItem>,val tool:Tool,val revealed:Boolean,val showSolution:Boolean)
+
+    fun open(a:Activity,card:Study.Card,index:Int,count:Int,onExit:()->Unit={},
+             onSkip:(()->Unit)?=null,round:ReviewRound?=null,next:()->Unit) {
+        val dir=File(a.cacheDir,"review_"+newId())
+        val wait=AlertDialog.Builder(a).setMessage("正在打开复习卡片…").setCancelable(false).show()
+        App.bg {
+            val result=runCatching { prepare(card,dir) }
+            App.ui {
+                if(a.isDestroyed || a.isFinishing || !wait.isShowing) {
+                    App.bg { dir.deleteRecursively() }
+                    return@ui
+                }
+                wait.dismiss()
+                result.fold({ present(a,card,it,dir,index,count,onExit,onSkip,round,next) }) { err ->
+                    val prompt=AlertDialog.Builder(a).setTitle("第 ${index+1} 张卡片无法打开")
+                        .setMessage(err.message ?: "请检查题面或原摘录")
+                        .setNegativeButton("退出复习") { _,_->onExit() }.setOnCancelListener { onExit() }
+                        .setPositiveButton("重试") { _,_->open(a,card,index,count,onExit,onSkip,round,next) }
+                    if(onSkip!=null) prompt.setNeutralButton("跳过") { _,_->onSkip() }
+                    prompt.show()
+                }
+            }
+        }
+    }
+
+    private fun present(a:Activity,card:Study.Card,page:Page,dir:File,index:Int,count:Int,
+                        onExit:()->Unit,onSkip:(()->Unit)?,round:ReviewRound?,next:()->Unit) {
         val original=masks(page).toString()
         val back=page.items.any { it.layer=="back" }
-        var mode=if (back || page.items.any { it is TapeItem }) Tool.PEN else Tool.TAPE
-        var revealed=false
-        page.layerState=layers(mode==Tool.TAPE,false,back)
+        val linked=card.data.has("exerciseKey")
+        val draft=round?.takeDraft(index)
+        if(draft!=null) page.items.addAll(draft.answers)
+        var mode=draft?.tool ?: if (linked || back || page.items.any { it is TapeItem }) Tool.PEN else Tool.TAPE
+        var revealed=draft?.revealed ?: false
+        page.layerState=layers(mode==Tool.TAPE,revealed,back)
         val cv=InkCanvasView(a).apply {
             strokeColor[0]=INK
             strokeWidth[0]=1.45f
@@ -122,21 +160,31 @@ internal object ReviewSheet {
             paint.isFakeBoldText=bold
             gravity=Gravity.CENTER_VERTICAL
         }
+        val narrow=metrics.widthPixels<dp(520)
+        val inset=dp(if(narrow) 8 else 18)
         val body=a.column().apply {
-            setPadding(dp(18),dp(12),dp(18),dp(12))
+            setPadding(inset,dp(12),inset,dp(12))
             setBackgroundColor(palette[R.color.desk])
         }
         val header=a.row()
         val quit=UiKit.iconBtn(a,R.drawable.ic_close,"退出复习",40f,10f) {}
         header.addView(quit)
-        val title=label(a.getString(R.string.review_heading,index+1,count,
-            Repo.getActive(card.origin)?.name ?: card.title),16f,ink,true).apply {
+        val heading=if(narrow) "${index+1} / $count" else a.getString(R.string.review_heading,index+1,count,
+            Repo.getActive(card.origin)?.name ?: card.title)
+        val title=label(heading,16f,ink,true).apply {
             setSingleLine();ellipsize=android.text.TextUtils.TruncateAt.END
         }
         header.addView(title,LinearLayout.LayoutParams(0,-2,1f))
-        val note=a.pill("回到笔记") {}
+        val note=a.pill(if(linked) "回到错题" else "回到笔记") {}
+        val skip=a.pill("跳过") {}
+        if(onSkip!=null) header.addView(skip)
         header.addView(note)
         val edit=a.pill("编辑背面") {}
+        if(narrow) for(button in listOf(skip,note,edit)) {
+            button.setPadding(dp(6),dp(6),dp(6),dp(6))
+            button.minWidth=dp(42)
+            button.minHeight=dp(42)
+        }
         edit.setTextColor(brand)
         header.addView(edit)
         body.addView(header)
@@ -163,7 +211,10 @@ internal object ReviewSheet {
             ellipsize=android.text.TextUtils.TruncateAt.END
             setPadding(dp(14),0,0,0)
         },LinearLayout.LayoutParams(0,-2,1f))
-        val compare=a.pill("核对原文") {}
+        caption.addView(a.pill("查看原文") {
+            ReviewSource.show(a,card.captureSource ?: Knowledge.ref(card.book,card.page))
+        })
+        val compare=a.pill("对照题面") {}
         caption.addView(compare)
         cardView.addView(caption)
         val bar=a.row()
@@ -180,7 +231,7 @@ internal object ReviewSheet {
         }
         val overlay=OverlayView(a)
         cv.overlay=overlay
-        val solution=ImageView(a).apply { scaleType=ImageView.ScaleType.FIT_CENTER;contentDescription="卡片背面解析" }
+        val solution=ExcerptPreview.Picture(a,enlargeOnTap=true).apply { contentDescription="卡片背面解析" }
         val stage=FrameLayout(a).apply {
             addView(cv,FrameLayout.LayoutParams(-1,-1))
             addView(overlay,FrameLayout.LayoutParams(-1,-1))
@@ -193,7 +244,11 @@ internal object ReviewSheet {
         }
         cardView.addView(strip,-1,dp(48))
         val hint=label("",13f,dim).apply { gravity=Gravity.CENTER;maxLines=2 }
-        body.addView(hint,-1,dp(36))
+        val undoGrade=if(round?.canUndo==true) a.pill("撤销上次评分") {}.apply { setTextColor(brand) } else null
+        body.addView(a.row().apply {
+            addView(hint,LinearLayout.LayoutParams(0,-1,1f))
+            if(undoGrade!=null) addView(undoGrade)
+        },-1,dp(38))
         val controls=a.row().apply { gravity=Gravity.CENTER }
         val flip=a.pill("翻面看答案") {}.apply {
             background=UiKit.rippleRound(a,brand,14f)
@@ -207,9 +262,9 @@ internal object ReviewSheet {
         body.addView(controls,-1,dp(54))
         val dialog=AlertDialog.Builder(a).setView(body).setCancelable(false).show()
         dialog.window?.setLayout(minOf(dp(1100),(metrics.widthPixels*.98f).toInt()),(metrics.heightPixels*.96f).toInt())
-        dialog.setOnDismissListener { dir.deleteRecursively() }
+        dialog.setOnDismissListener { solution.image=null;App.bg { dir.deleteRecursively() } }
         val buttons=linkedMapOf<Tool,TextView>()
-        var showSolution=false
+        var showSolution=draft?.showSolution ?: false
         var version=0
         fun paint() {
             cv.tool=if(revealed) Tool.HAND else mode
@@ -221,7 +276,7 @@ internal object ReviewSheet {
                 cv.invalidate()
                 overlay.invalidate()
             }
-            val custom=revealed && showSolution && solution.drawable!=null
+            val custom=revealed && showSolution && solution.image!=null
             solution.visibility=if(custom) View.VISIBLE else View.GONE
             cv.visibility=if(custom) View.INVISIBLE else View.VISIBLE
             overlay.visibility=cv.visibility
@@ -232,19 +287,20 @@ internal object ReviewSheet {
             grades.visibility=if(revealed) View.VISIBLE else View.GONE
             track.visibility=if(revealed) View.INVISIBLE else View.VISIBLE
             answer.visibility=if(revealed) View.VISIBLE else View.INVISIBLE
-            compare.visibility=if(revealed && solution.drawable!=null) View.VISIBLE else View.GONE
-            compare.text=if(custom) "核对原文" else "查看背面"
+            compare.visibility=if(revealed && solution.image!=null) View.VISIBLE else View.GONE
+            compare.text=if(custom) "对照题面" else "查看背面"
             hint.text=when {
-                revealed && !back && page.items.none { it is TapeItem } && solution.drawable==null && answer.text.isBlank() ->
+                revealed && !back && page.items.none { it is TapeItem } && solution.image==null && answer.text.isBlank() ->
                     "背面还没有答案，点右上角「编辑背面」添加解析。"
                 revealed -> if(index+1==count) "选择掌握程度，完成本轮复习" else "选择掌握程度，进入下一张"
                 mode==Tool.TAPE -> "拖动胶带遮住答案，再选手写或文字。也可以直接翻面。"
                 mode==Tool.TEXT -> "轻点空白处输入，点已填文字可以修改。"
                 mode==Tool.ERASER -> "橡皮只擦除本轮作答。"
+                linked -> "在题面下方作答，翻面核对解析。本轮笔迹不会写入错题本。"
                 else -> "在胶带上写下答案，然后翻面核对。"
             }
             for((tool,button) in buttons) {
-                val active=tool==mode
+                val active=tool==mode.sheetButton
                 if(button.tag==active) continue
                 button.tag=active
                 button.isSelected=active
@@ -254,7 +310,7 @@ internal object ReviewSheet {
         }
         fun refreshBack() {
             val request=++version
-            solution.setImageDrawable(null)
+            solution.image=null
             answer.text=card.data.optString("answer")
             if(!SolutionSheet.hasBack(card) && card.workbook==null) return
             App.bg {
@@ -262,7 +318,7 @@ internal object ReviewSheet {
                 App.ui {
                     if(dialog.isShowing && request==version) {
                         result.onFailure { answer.text=it.message ?: "背面未能载入" }
-                        solution.setImageBitmap(result.getOrNull())
+                        solution.image=result.getOrNull()
                         if(revealed) paint()
                     } else result.getOrNull()?.recycle()
                 }
@@ -279,12 +335,13 @@ internal object ReviewSheet {
         }
         compare.setOnClickListener { showSolution=!showSolution;paint() }
         flip.setOnClickListener { revealed=true;showSolution=true;paint() }
+        fun select(tool:Tool) {
+            if (mode==Tool.TAPE) cv.setAllTapesRevealed(false)
+            mode=tool
+            paint()
+        }
         for((tool,name) in listOf(Tool.TAPE to "胶带",Tool.PEN to "手写",Tool.TEXT to "文字",Tool.ERASER to "橡皮")) {
-            buttons[tool]=a.pill(name) {
-                if (mode==Tool.TAPE) cv.setAllTapesRevealed(false)
-                mode=tool
-                paint()
-            }.also(bar::addView)
+            buttons[tool]=a.sheetToolButton(tool,name,::select).also(bar::addView)
         }
         bar.addView(a.pill("胶带宽度") {
             val widths=listOf(14,22,28,38,52,72)
@@ -318,7 +375,6 @@ internal object ReviewSheet {
                 val mask=page.items.lastOrNull { it is TapeItem && it.bounds.contains(x,y) } as? TapeItem
                 val font=mask?.let { (it.thickness*.56f).coerceIn(9f,24f) } ?: 16f
                 val left=(mask?.let { minOf(it.x1,it.x2) } ?: existing?.x ?: x).coerceIn(0f,page.width-26f)
-                // A full-width text box would intercept taps on the next blank in this line.
                 val available=page.width-left-4f
                 val width=(mask?.let { kotlin.math.abs(it.x2-it.x1) } ?: existing?.boxWidth ?: available)
                     .coerceIn(20f,available)
@@ -339,38 +395,59 @@ internal object ReviewSheet {
                 field.requestFocus()
             }
         }
-        fun finish(grade:Int?=null, after:()->Unit = {}) {
+        var saving=false
+        fun responses()=Draft(page.items.filter { it.layer==ANSWER },mode,revealed,showSolution)
+        fun finish(grade:Int?=null, after:()->Unit = onExit) {
+            if(saving || !dialog.isShowing) return
+            saving=true
             val saved=masks(page)
             if(grade!=null || saved.toString()!=original) {
-                Study.save(a,card,Study.Kind.REVIEW,change={ data ->
+                var before=emptyMap<String,Long>()
+                Study.save(a,card,Study.Kind.REVIEW,failed={ saving=false },change={ data ->
                     data.put("masks",saved)
                     if (grade!=null) {
-                        val days=data.optInt("interval",1).coerceIn(1,365)
-                        val interval=listOf(0,1,days*2,days*4)[grade].coerceAtMost(365)
-                        val delay=if(interval==0) 600000L else 86400000L*interval
-                        data.put("interval",interval).put("due",System.currentTimeMillis()+delay)
+                        before=ReviewRound.schedule(data)
+                        grade(data,grade,System.currentTimeMillis())
                     }
-                }) { dialog.dismiss();after() }
+                }) {
+                    if(grade!=null) round?.graded(index,before,responses())
+                    dialog.dismiss()
+                    after()
+                }
             } else { dialog.dismiss();after() }
         }
+        undoGrade?.setOnClickListener { finish { round?.undo(index,responses()) } }
+        if(onSkip!=null) skip.setOnClickListener { finish(after=onSkip) }
         quit.setOnClickListener { finish() }
         dialog.setOnKeyListener { _,key,event ->
             if(key!=android.view.KeyEvent.KEYCODE_BACK) false
             else { if(event.action==android.view.KeyEvent.ACTION_UP) finish(); true }
         }
-        note.setOnClickListener { finish { Knowledge.open(a,Knowledge.ref(card.book,card.page)) } }
+        note.setOnClickListener { finish { onExit();Knowledge.open(a,Knowledge.ref(card.book,card.page)) } }
         val compact=metrics.widthPixels<dp(620)
         val options=listOf(if(compact) "正面" else "继续作答","忘记了","困难","一般","简单")
         val accents=listOf(dim,0xffb0423a.toInt(),0xff98550c.toInt(),0xff2c5f9c.toInt(),brand)
         for((i,name) in options.withIndex()) {
             val hue=accents[i]
-            val button=label(name,if(compact) 13f else 15f,hue,true).apply {
+            fun choose() {
+                if(i==0) { revealed=false;paint() }
+                else finish(i-1,next)
+            }
+            val button=LinearLayout(a).apply {
+                orientation=LinearLayout.VERTICAL
                 gravity=Gravity.CENTER
                 background=UiKit.rippleRound(a,(hue and 0xffffff) or 0x18000000,12f)
-                setOnClickListener {
-                    if(i==0) { revealed=false;paint() }
-                    else finish(i-1,next)
+                addView(label(name,if(compact) 13f else 15f,hue,true).apply {
+                    gravity=Gravity.CENTER
+                    setOnClickListener { choose() }
+                })
+                if(i>0) {
+                    val days=interval(card.data,i-1)
+                    val delay=if(days==0) "10 分钟" else "$days 天"
+                    addView(label(delay,if(compact) 10f else 12f,hue).apply { gravity=Gravity.CENTER })
+                    contentDescription="$name，$delay 后复习"
                 }
+                setOnClickListener { choose() }
             }
             grades.addView(button,LinearLayout.LayoutParams(if(compact) 0 else dp(105),dp(46),
                 if(compact) 1f else 0f).apply { marginStart=dp(if(compact) 3 else 10) })

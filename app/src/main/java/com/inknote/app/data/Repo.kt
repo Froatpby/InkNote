@@ -16,21 +16,24 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-/** Library index + file storage. All methods are cheap except import / load / save. */
 object Repo {
     private lateinit var root: File
     internal val libraryGeneration = AtomicLong()
     private val replacedBooks = ConcurrentHashMap<String, Long>()
     internal fun bookGeneration(id: String) = replacedBooks[id] ?: 0L
+    @Synchronized
     internal fun markReplaced(id: String) {
+        indexes.remove(id)
         replacedBooks[id] = libraryGeneration.incrementAndGet()
-        // Invalidate any delayed write that was scheduled before the replacement.
         nbLastWrittenSeq[id] = nextSaveSeq(id)
     }
     private val entries = LinkedHashMap<String, LibEntry>()
@@ -39,6 +42,25 @@ object Repo {
     private val nbLocks = ConcurrentHashMap<String, Any>()
     private val nbSeqGen = ConcurrentHashMap<String, AtomicLong>()
     private val nbLastWrittenSeq = ConcurrentHashMap<String, Long>()
+
+    private class CachedIndex(val index: NotebookSerializer.Index, val stamp:FileStamp) {
+        val weight: Int = (512L + index.pages.sumOf { page ->
+            if (page.layerState.isNotEmpty()) page.refreshLayers()
+            768L + 2L * (page.notes.length + page.layerState.length + page.bookmarkLabel.length) +
+                page.items.sumOf { item ->
+                    384L + 2L * (item.uid.length + item.meta.length + item.layer.length) + when (item) {
+                        is Stroke -> item.points.size * 4L
+                        is TextItem -> item.text.length * 2L
+                        is ImageItem -> item.fileName.length * 2L
+                        is TapeItem -> 0L
+                    }
+                }
+        }).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+    private val indexes = object : android.util.LruCache<String,CachedIndex>(8 * 1024 * 1024) {
+        override fun sizeOf(key:String, value:CachedIndex) = value.weight
+    }
+    internal fun clearIndexes() = indexes.evictAll()
 
     val COVER_COLORS = intArrayOf(
         0xFF3D6BF5.toInt(), 0xFF1F9D8B.toInt(), 0xFFE0563B.toInt(), 0xFFF2A93B.toInt(),
@@ -60,11 +82,12 @@ object Repo {
         load()
     }
 
-    // ---------- index ----------
     private fun indexFile() = File(root, "library.json")
 
     @Synchronized
     private fun load() {
+        clearIndexes()
+        libraryGeneration.incrementAndGet()
         entries.clear()
         originCache.clear()
         hasPdfCache.clear()
@@ -90,7 +113,9 @@ object Repo {
         obj.getString("id"), EntryType.valueOf(obj.getString("type")), obj.getString("name"),
         if (obj.isNull("parent")) null else obj.getString("parent"), obj.optInt("color", COVER_COLORS[0]),
         obj.optLong("created"), obj.optLong("modified"), obj.optBoolean("starred", false), obj.optLong("deletedAt", 0L),
-    )
+    ).apply {
+        if (type == EntryType.NOTEBOOK) wrongBook = obj.opt("wrongBook") as? Boolean
+    }
 
     @Synchronized
     fun persist() {
@@ -101,6 +126,7 @@ object Repo {
                 put("parent", e.parentId ?: JSONObject.NULL); put("color", e.color)
                 put("created", e.created); put("modified", e.modified)
                 put("starred", e.starred)
+                if (e.type == EntryType.NOTEBOOK) e.wrongBook?.let { put("wrongBook", it) }
                 if (e.deletedAt > 0L) put("deletedAt", e.deletedAt)
             })
         }
@@ -112,20 +138,32 @@ object Repo {
     fun all(): List<LibEntry> = entries.values.filter { !it.isTrashed }
 
     @Synchronized
-    fun starred(): List<LibEntry> = entries.values.filter { !it.isTrashed && it.starred }
+    internal fun shelfEntries(): List<LibEntry> = entries.values.filter { it.onShelf }
+
+    internal fun indexShelf(pending: List<LibEntry>) {
+        for (entry in pending) synchronized(lockFor(entry.id)) {
+            if (entry.wrongBook == null) {
+                val index = loadIndex(entry.id)
+                entry.wrongBook = index != null && wrongBookSource(entry.id, index.pages) != null
+            }
+        }
+    }
+
+    @Synchronized
+    fun starred(): List<LibEntry> = entries.values.filter { it.onShelf && it.starred }
 
     internal const val RECENT_LIMIT = 20
 
     @Synchronized
     fun recent(limit: Int = RECENT_LIMIT): List<LibEntry> =
-        entries.values.filter { !it.isTrashed && it.type != EntryType.FOLDER }.sortedByDescending { it.modified }.take(limit)
+        entries.values.filter { it.onShelf && it.type != EntryType.FOLDER }.sortedByDescending { it.modified }.take(limit)
 
     private fun hasPdf(id: String): Boolean =
         hasPdfCache.getOrPut(id) { File(notebookDir(id), "source.pdf").exists() }
 
     @Synchronized
     fun pdfNotebooks(): List<LibEntry> =
-        entries.values.filter { !it.isTrashed && it.type == EntryType.NOTEBOOK && hasPdf(it.id) }
+        entries.values.filter { it.onShelf && it.type == EntryType.NOTEBOOK && hasPdf(it.id) }
 
     @Synchronized
     fun markdownDocs(): List<LibEntry> =
@@ -167,7 +205,7 @@ object Repo {
 
     @Synchronized
     fun children(parentId: String?): List<LibEntry> =
-        entries.values.filter { !it.isTrashed && it.parentId == parentId }
+        entries.values.filter { it.onShelf && it.parentId == parentId }
 
     @Synchronized
     fun trashedChildrenCount(folderId: String): Int =
@@ -175,7 +213,7 @@ object Repo {
 
     @Synchronized
     fun search(q: String): List<LibEntry> =
-        entries.values.filter { !it.isTrashed && it.name.contains(q, ignoreCase = true) }
+        entries.values.filter { it.onShelf && it.name.contains(q, ignoreCase = true) }
 
     @Synchronized
     fun get(id: String?): LibEntry? = id?.let { entries[it] }
@@ -206,8 +244,8 @@ object Repo {
         return add(LibEntry(newId(), EntryType.FOLDER, name, parent, color, now, now))
     }
 
-    /** Publish only after the complete book and its attachments are present. */
-    internal fun publishBook(book: Notebook, source: String?, assets: Map<String, File> = emptyMap()): LibEntry {
+    internal fun publishBook(book: Notebook, source: String?, assets: Map<String, File> = emptyMap(),
+                             folder: String? = null, color: Int? = null): LibEntry {
         val id = book.id
         val dir = notebookDir(id)
         require(id.matches(Regex("[a-f0-9]{16}")) && book.pages.isNotEmpty() && dir.mkdir())
@@ -222,18 +260,20 @@ object Repo {
             saveNotebook(book)
             val parent = getActive(source)
             val now = System.currentTimeMillis()
-            return add(LibEntry(id, EntryType.NOTEBOOK, book.title, parent?.parentId,
-                parent?.color ?: COVER_COLORS[0], now, now))
+            return add(LibEntry(id, EntryType.NOTEBOOK, book.title, folder ?: parent?.parentId,
+                color ?: parent?.color ?: COVER_COLORS[0], now, now).apply {
+                wrongBook = wrongBookSource(id, book.pages) != null
+            })
         } catch (e: Exception) { dir.deleteRecursively(); throw e }
     }
 
     fun createNotebook(
         title: String, parent: String?, color: Int, template: Template, bg: Int,
-        w: Float, h: Float, isInfinite: Boolean = false,
+        w: Float, h: Float, isInfinite: Boolean = false, paperStyle: PaperStyle = PaperStyle.DEFAULT,
     ): LibEntry {
         val id = newId()
         val nb = Notebook(id, title)
-        nb.pages.add(Page(template = template, width = w, height = h, bgColor = bg, isInfinite = isInfinite))
+        nb.pages.add(Page(template = template, width = w, height = h, bgColor = bg, isInfinite = isInfinite, paperStyle = paperStyle))
         saveNotebook(nb)
         if (isInfinite) File(notebookDir(id), "origin.txt").writeText("INF")
         originCache[id] = if (isInfinite) "INF" else ""
@@ -261,7 +301,7 @@ object Repo {
         }
     }
 
-    fun createFromPdfFile(id: String, pdf: File, title: String, parent: String?, coverColor: Int = COVER_COLORS[2]): LibEntry {
+    internal fun readPdfPages(id:String,pdf:File,title:String):Notebook {
         val nb = Notebook(id, title, pdfFile = pdf.name)
         ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
             PdfRenderer(fd).use { r ->
@@ -280,6 +320,11 @@ object Repo {
                 }
             }
         }
+        return nb
+    }
+
+    fun createFromPdfFile(id: String, pdf: File, title: String, parent: String?, coverColor: Int = COVER_COLORS[2]): LibEntry {
+        val nb=readPdfPages(id,pdf,title)
         saveNotebook(nb)
         originCache.remove(id)
         hasPdfCache[id] = true
@@ -287,7 +332,6 @@ object Repo {
         return add(LibEntry(id, EntryType.NOTEBOOK, title, parent, coverColor, now, now))
     }
 
-    /** Returns "PDF", "DOCX", "PPTX", "XMIND", "INF", or "" for plain handwritten notebooks. */
     fun notebookOrigin(id: String): String = originCache.getOrPut(id) {
         val dir = notebookDir(id)
         val tagFile = File(dir, "origin.txt")
@@ -323,7 +367,6 @@ object Repo {
     fun importXMind(ctx: Context, uri: Uri, parent: String?): LibEntry {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalStateException("无法读取 .xmind 文件")
-        // Validate archive parses cleanly
         XMindParser.parse(bytes.inputStream())
         val name = displayName(ctx, uri)?.removeSuffix(".xmind")?.removeSuffix(".XMIND")?.ifBlank { null } ?: "思维导图"
         return createXMindFromBytes(name, parent, bytes)
@@ -383,13 +426,24 @@ object Repo {
         return roots.size
     }
 
+    private var lastTrashBatch = 0L
     @Synchronized
-    fun moveToTrash(ids: Collection<String>) {
+    fun moveToTrash(ids: Collection<String>): Long {
         val used = entries.values.mapTo(HashSet()) { it.deletedAt }
-        var batch = System.currentTimeMillis()
+        var batch = maxOf(System.currentTimeMillis(),lastTrashBatch+1)
         while (batch in used) batch++
+        lastTrashBatch = batch
         changeTrashBatch(ids, 0L, batch, entries.values.groupBy { it.parentId })
         persist()
+        return batch
+    }
+
+    @Synchronized
+    internal fun undoTrash(ids: Collection<String>, batch: Long): Boolean {
+        val remaining = ids.filter { batch > 0 && entries[it]?.deletedAt == batch }
+        if (remaining.isEmpty()) return false
+        restoreFromTrash(remaining)
+        return true
     }
 
     private fun changeTrashBatch(ids: Collection<String>, from: Long, to: Long, children: Map<String?, List<LibEntry>>) {
@@ -441,6 +495,7 @@ object Repo {
         when (e.type) {
             EntryType.NOTEBOOK -> {
                 synchronized(lockFor(id)) {
+                    indexes.remove(id)
                     notebookDir(id).deleteRecursively()
                 }
                 originCache.remove(id)
@@ -462,6 +517,7 @@ object Repo {
         Prefs.clearSplitMemory(id)
         Prefs.clearSplitMemoryByRightId(id)
         Prefs.forgetSplitPages(id)
+        Prefs.forgetScratchSize(id)
         android.util.AtomicFile(scratchFile(com.inknote.app.App.instance, id)).delete()
     }
 
@@ -511,7 +567,6 @@ object Repo {
         else -> String.format(java.util.Locale.getDefault(), "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     }
 
-    /** Exports the entire local library (index + notebooks + markdown + xmind) into a standard ZIP archive. */
     fun exportBackupZip(ctx: Context, outUri: Uri): Int {
         persist()
         var fileCount = 0
@@ -542,13 +597,12 @@ object Repo {
         return fileCount
     }
 
-    /** Restores a full library backup ZIP created by [exportBackupZip]. */
     fun importBackupZip(ctx: Context, inUri: Uri): Int {
         val stage = java.nio.file.Files.createTempDirectory(root.toPath(), ".restore_new_").toFile()
         val stageCanon = stage.canonicalPath + File.separator
         var extracted = 0
         var totalBytes = 0L
-        val maxExtractBytes = 2L * 1024L * 1024L * 1024L // 2 GB safety cap
+        val maxExtractBytes = 2L * 1024L * 1024L * 1024L
         val buf = ByteArray(16 * 1024)
         try {
             ctx.contentResolver.openInputStream(inUri)?.use { raw ->
@@ -584,7 +638,7 @@ object Repo {
             } ?: throw IllegalStateException("无法读取备份文件")
 
             val stagedIndex = File(stage, "library.json")
-            if (!stagedIndex.exists()) throw IllegalArgumentException("所选压缩包不是有效的墨记备份文件（缺少 library.json）")
+            if (!stagedIndex.exists()) throw IllegalArgumentException("所选压缩包不是有效的笔记备份文件（缺少 library.json）")
             validateBackup(stage, JSONArray(stagedIndex.readText()))
 
             synchronized(this) {
@@ -684,17 +738,20 @@ object Repo {
         if (!reserved) throw IOException("无法创建副本")
         try {
             when (entry.type) {
-                EntryType.NOTEBOOK -> synchronized(lockFor(id)) {
-                    val source = notebookDir(id)
-                    val book = readCompleteNotebook(source, nid)
-                    book.title = title
-                    val files = source.listFiles() ?: throw IOException("无法读取笔记目录")
-                    for (child in files) {
-                        if (child.isFile && child.name != "notebook.bin" && !child.name.endsWith(".tmp") && !child.name.endsWith(".bak")) {
-                            child.copyTo(File(target, child.name))
+                EntryType.NOTEBOOK -> {
+                    val book = synchronized(lockFor(id)) {
+                        val source = notebookDir(id)
+                        val original = readCompleteNotebook(source, nid)
+                        val files = source.listFiles() ?: throw IOException("无法读取笔记目录")
+                        for (child in files) {
+                            if (child.isFile && child.name != "notebook.bin" && !child.name.endsWith(".tmp") && !child.name.endsWith(".bak")) {
+                                child.copyTo(File(target, child.name))
+                            }
                         }
+                        original
                     }
-                    atomicWrite(File(target, "notebook.bin"), NotebookSerializer.write(book))
+                    book.title = title
+                    atomicWrite(File(target, "notebook.bin")) { NotebookSerializer.write(book, it) }
                 }
                 EntryType.MARKDOWN -> mdFile(id).copyTo(target, overwrite = true)
                 EntryType.XMIND -> {
@@ -714,22 +771,40 @@ object Repo {
         }
     }
 
-    // ---------- files ----------
     fun notebookDir(id: String) = File(root, "nb/$id")
     fun coverFile(id: String) = File(notebookDir(id), "cover.png")
     fun mdFile(id: String) = File(root, "md/$id.md")
     fun xmindFile(id: String) = File(root, "xmind/$id.xmind")
 
-    /** Search, backlinks and study lists do not need ordinary handwriting. */
+    internal data class FileStamp(val modified:FileTime,val size:Long,val identity:Any?)
+    internal fun stamp(file:File):FileStamp {
+        val attrs=Files.readAttributes(file.toPath(),BasicFileAttributes::class.java)
+        return FileStamp(attrs.lastModifiedTime(),attrs.size(),attrs.fileKey())
+    }
+
     internal fun loadIndex(id: String): NotebookSerializer.Index? = synchronized(lockFor(id)) {
         val file = File(notebookDir(id), "notebook.bin")
-        if (!file.isFile) return@synchronized null
+        val stamp=try { stamp(file) } catch (_:IOException) { return@synchronized null }
+        indexes.get(id)?.let { if (it.stamp == stamp) return@synchronized it.index }
+        val generation = libraryGeneration.get()
         try {
-            file.inputStream().use { NotebookSerializer.readIndex(id, it) }
+            val index = file.inputStream().use { NotebookSerializer.readIndex(id, it) }
+            val entry = CachedIndex(index,stamp)
+            if (entry.weight <= indexes.maxSize() && generation == libraryGeneration.get()) indexes.put(id,entry)
+            index
         } catch (e: Exception) {
             e.printStackTrace()
             null
         }
+    }
+
+    internal fun coverSource(id: String): Pair<Page, File?>? = synchronized(lockFor(id)) {
+        val dir = notebookDir(id)
+        val source = File(dir, "notebook.bin")
+        if (!source.isFile) return@synchronized null
+        val book = source.inputStream().use { NotebookSerializer.readFirstPage(id, it) }
+        val page = book.pages.firstOrNull() ?: return@synchronized null
+        page to book.pdfFile?.let { File(dir, it) }
     }
 
     fun loadNotebook(id: String): Notebook? {
@@ -751,12 +826,12 @@ object Repo {
 
     fun nextSaveSeq(id: String): Long = nbSeqGen.computeIfAbsent(id) { AtomicLong(0L) }.incrementAndGet()
 
-    /** Study updates must never write back a snapshot from an earlier scan. */
     internal fun updateStoredBook(id: String, change: (Notebook) -> Boolean): Notebook {
         val result = synchronized(lockFor(id)) {
+            val generation = bookGeneration(id)
             val book = checkNotNull(loadNotebook(id)) { "笔记已移除" }
             if (!change(book)) return book
-            check(saveNotebookBytesOrdered(id, NotebookSerializer.write(book), nextSaveSeq(id), true)) { "笔记已更新或移除" }
+            check(saveNotebookOrdered(book, nextSaveSeq(id), expectedGeneration = generation)) { "笔记已更新或移除" }
             markReplaced(id)
             book
         }
@@ -764,25 +839,51 @@ object Repo {
         return result
     }
 
-    fun saveNotebook(nb: Notebook) = saveNotebookBytes(nb.id, NotebookSerializer.write(nb))
+    fun saveNotebook(nb: Notebook) {
+        saveNotebookOrdered(nb, nextSaveSeq(nb.id), requireActiveEntry = false)
+    }
+
+    internal fun saveNotebookOrdered(nb: Notebook, seq: Long, requireActiveEntry: Boolean = true,
+                                     expectedGeneration: Long? = null): Boolean =
+        saveOrdered(nb.id, seq, requireActiveEntry, nb.pages, expectedGeneration) { NotebookSerializer.write(nb, it) }
 
     fun saveNotebookBytes(id: String, bytes: ByteArray) {
         val seq = nextSaveSeq(id)
         saveNotebookBytesOrdered(id, bytes, seq, requireActiveEntry = false)
     }
 
-    fun saveNotebookBytesOrdered(id: String, bytes: ByteArray, seq: Long, requireActiveEntry: Boolean = false): Boolean {
-        synchronized(lockFor(id)) {
-            if (requireActiveEntry && getActive(id)?.type != EntryType.NOTEBOOK) return false
-            val prev = nbLastWrittenSeq[id]
-            if (prev != null && seq < prev) return false
-            val dir = notebookDir(id).apply { mkdirs() }
-            // Failure of an optional timed snapshot must not prevent saving new work.
-            runCatching { Versions.capture(id, "自动保存前", periodic = true) }.onFailure { it.printStackTrace() }
-            atomicWrite(File(dir, "notebook.bin"), bytes)
-            nbLastWrittenSeq[id] = seq
-            libraryGeneration.incrementAndGet()
-            return true
+    fun saveNotebookBytesOrdered(id: String, bytes: ByteArray, seq: Long, requireActiveEntry: Boolean = false,
+                                 pages: List<Page>? = null): Boolean =
+        saveOrdered(id, seq, requireActiveEntry, pages, null) { it.write(bytes) }
+
+    private fun saveOrdered(id: String, seq: Long, requireActiveEntry: Boolean, pages: List<Page>?,
+                            expectedGeneration: Long?, write: (FileOutputStream) -> Unit): Boolean {
+        fun current(): Boolean = (!requireActiveEntry || getActive(id)?.type == EntryType.NOTEBOOK) &&
+            (expectedGeneration == null || bookGeneration(id) == expectedGeneration) &&
+            seq >= (nbLastWrittenSeq[id] ?: Long.MIN_VALUE)
+
+        val dir = notebookDir(id)
+        val lock = lockFor(id)
+        synchronized(lock) {
+            if (!current()) return false
+            dir.mkdirs()
+        }
+        val wrongBook = pages?.let { wrongBookSource(id, it) != null }
+        val file = File(dir, "notebook.bin")
+        return stageWrite(file, write) { tmp ->
+            synchronized(lock) {
+                if (!current()) return@stageWrite false
+                runCatching { Versions.capture(id, "自动保存前", periodic = true) }.onFailure { it.printStackTrace() }
+                synchronized(this) {
+                    if (!current()) return@stageWrite false
+                    commitFile(tmp, file)
+                    indexes.remove(id)
+                    entries[id]?.wrongBook = wrongBook
+                    nbLastWrittenSeq[id] = seq
+                    libraryGeneration.incrementAndGet()
+                    true
+                }
+            }
         }
     }
 
@@ -795,25 +896,33 @@ object Repo {
     }
 
     fun atomicWrite(f: File, bytes: ByteArray) {
+        atomicWrite(f) { it.write(bytes) }
+    }
+
+    internal fun atomicWrite(f: File, write: (FileOutputStream) -> Unit) {
         f.parentFile?.mkdirs()
+        stageWrite(f, write) { commitFile(it, f) }
+    }
+
+    private fun <T> stageWrite(f: File, write: (FileOutputStream) -> Unit, commit: (File) -> T): T {
         val tmp = File(f.parentFile, "${f.name}.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
         try {
-            FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
-            if (!tmp.renameTo(f)) {
-                val bak = if (f.exists()) File(f.parentFile, "${f.name}.${System.nanoTime()}.bak") else null
-                if (bak != null && !f.renameTo(bak)) {
-                    throw IOException("Failed to rotate existing file: ${f.name}")
-                }
-                if (!tmp.renameTo(f)) {
-                    bak?.renameTo(f)
-                    throw IOException("Failed to commit file: ${f.name}")
-                }
-                bak?.delete()
-            }
-        } catch (t: Throwable) {
+            FileOutputStream(tmp).use { write(it); it.fd.sync() }
+            return commit(tmp)
+        } finally {
             tmp.delete()
-            throw t
         }
+    }
+
+    private fun commitFile(tmp: File, f: File) {
+        if (tmp.renameTo(f)) return
+        val bak = if (f.exists()) File(f.parentFile, "${f.name}.${System.nanoTime()}.bak") else null
+        if (bak != null && !f.renameTo(bak)) throw IOException("Failed to rotate existing file: ${f.name}")
+        if (!tmp.renameTo(f)) {
+            bak?.renameTo(f)
+            throw IOException("Failed to commit file: ${f.name}")
+        }
+        bak?.delete()
     }
 
     fun displayName(ctx: Context, uri: Uri): String? {

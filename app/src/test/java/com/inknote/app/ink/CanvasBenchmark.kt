@@ -13,7 +13,6 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import kotlin.system.measureNanoTime
 
-/** Local comparison only. Timing is deliberately not a unit-test assertion. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = App::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)

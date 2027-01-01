@@ -7,13 +7,14 @@ import android.graphics.drawable.ColorDrawable
 import android.view.*
 import android.widget.*
 import android.widget.LinearLayout.LayoutParams as Box
+import androidx.appcompat.widget.AppCompatCheckBox
 import com.inknote.app.Prefs
 import com.inknote.app.R
 import com.inknote.app.data.LanSync
 import com.inknote.app.ink.Tool
 
 internal enum class SettingsPage(val label:String,val short:String,val icon:Int) {
-    LOOK("界面配色","配色",R.drawable.ic_palette),
+    LOOK("主题与配色","主题",R.drawable.ic_palette),
     RACK("笔栏布局","笔栏",R.drawable.ic_case),
     PEN("手写笔","书写",R.drawable.ic_pen),
     GESTURE("手势与辅助","手势",R.drawable.ic_hand),
@@ -22,14 +23,6 @@ internal enum class SettingsPage(val label:String,val short:String,val icon:Int)
 
 internal enum class PreferenceChange { DOCK, RACK, ORDER, INK, INPUT, SPLIT, SYNC }
 
-internal fun orderedTools():List<Tool> {
-    val base=listOf(Tool.PEN,Tool.HIGHLIGHTER,Tool.ERASER,Tool.LASSO,Tool.PENCIL,
-        Tool.BALLPOINT,Tool.HAND,Tool.TAPE,Tool.TEXT,Tool.LASER)
-    val chosen=Prefs.getString("toolOrder","").split(",").mapNotNull { key -> base.find { it.name==key } }
-    return (chosen+base).distinct()
-}
-
-/** One shared, live settings surface. Neither host has to rebuild a document to apply changes. */
 internal class SettingsDialog(
     private val host:AppearanceActivity,
     private var page:SettingsPage,
@@ -191,8 +184,38 @@ internal class SettingsDialog(
         }
     }
     private fun appearance() {
-        hint("仅改变本机显示，保留原稿和导出颜色。",0)
-        grid(Palette.entries.size,columns,14) { i ->
+        val scene = Themes.current ?: Themes.previous() ?: StudioTheme()
+        val studio = FrameLayout(context).apply {
+            background = UiKit.roundBg(brand, dp(14).toFloat())
+            clipToOutline = true
+            addView(ImageView(context).apply { wallpaper(scene, true) }, -1, -1)
+            addView(View(context).apply {
+                background = android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(0xde062d25.toInt(), 0x18062d25, 0x65062d25))
+            }, -1, -1)
+            val detail = line(true).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16),0,dp(8),0)
+                append(textView("主题工作室",17,true,Color.WHITE))
+                append(textView(scene.name,13,false,Color.WHITE).apply { isSingleLine = true },gap=4)
+            }
+            addView(detail,FrameLayout.LayoutParams(-1,-1).apply { marginEnd = dp(100) })
+            addView(textView("打开  ›",14,true,brand).apply {
+                gravity = Gravity.CENTER
+                background = bg(Color.WHITE,18)
+            },FrameLayout.LayoutParams(dp(74),dp(34),Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(14) })
+            contentDescription = "主题工作室"
+            setOnClickListener {
+                ThemeStudio(host) {
+                    host.updateAppearance()
+                    render(true)
+                }.open()
+            }
+        }
+        content.append(studio,-1,dp(82))
+        hint("基础配色 · 选用后恢复标准布局，保留已保存的主题。",14)
+        grid(Palette.entries.size,columns,10) { i ->
             val p=Palette.entries[i]
             val on=p==Palette.current
             tile(on) {
@@ -203,7 +226,7 @@ internal class SettingsDialog(
                 }
             }.apply {
                 contentDescription=p.label
-                append(PaletteScene(context,p),-1,dp(if(compact) 75 else 112))
+                append(PaletteScene(context,p),-1,dp(if(compact) 66 else 94))
                 val detail=line()
                 detail.setPadding(dp(6),0,dp(4),0)
                 detail.append(textView(p.label,14,on,if(on) brand else tone),0,-2,1f)
@@ -211,7 +234,26 @@ internal class SettingsDialog(
                 append(detail,-1,dp(34),gap=3)
             }
         }
-        hint("米白会将编辑区的普通白纸显示成暖白，PDF 和自选纸色保持原样。",17)
+        val custom = Palette.custom(ThemeTints.saved())
+        val active = custom == Palette.current
+        val row = line().apply {
+            background = UiKit.rippleRound(context, color(R.color.bar), 14f,
+                if (active) brand else color(R.color.bar_line), if (active) 2f else 1f)
+            setPadding(dp(8),dp(8),dp(12),dp(8))
+            setOnClickListener {
+                ThemeEditor(host).open {
+                    host.updateAppearance()
+                    render(true)
+                }
+            }
+        }
+        row.append(PaletteScene(context,custom),dp(if(compact) 54 else 86),dp(48))
+        row.append(textView(custom.label,15,true,if(active) brand else tone).apply {
+            setPadding(dp(12),0,0,0)
+        },0,-2,1f)
+        row.append(textView(if(active) "已启用 · 调整" else "调色  ›",13,true,brand),-2,-2)
+        content.append(row,gap=12)
+        hint("米白会将编辑区的普通白纸显示成暖白，PDF 和自选纸色保持原样。",13)
     }
     private fun toggle(title:String,tip:String,on:Boolean,change:(Boolean)->Unit) {
         val row=line().apply {
@@ -276,7 +318,7 @@ internal class SettingsDialog(
     private fun gestures() {
         content.append(UiKit.writingFollowControl(host))
         caption("停笔与轻点",21)
-        toggle("停笔规整图形","画完稍作停顿，规整直线与图形",Prefs.holdToShape) { Prefs.holdToShape=it }
+        toggle("停笔规整图形","停笔预览规整效果，抬笔确认，继续书写可恢复原笔迹",Prefs.holdToShape) { Prefs.holdToShape=it }
         rule()
         toggle("荧光笔自动拉直","划线后停笔，将标记变成直线",Prefs.getInt("straightHL",1)==1) {
             Prefs.putInt("straightHL",if(it) 1 else 0)
@@ -310,16 +352,62 @@ internal class SettingsDialog(
             changed(PreferenceChange.SYNC)
         }
     }
+    private fun managePens() {
+        val heading = line()
+        heading.append(textView("固定在笔栏", 15, true, brand), 0, -2, 1f)
+        heading.append(host.command("恢复默认") {
+            resetRackTools()
+            selectedTool = -1
+            selectedInk = -1
+            changed(PreferenceChange.ORDER)
+            render(true)
+        }.apply { textSize = 13f; setTextColor(brand) }, -2, dp(40))
+        content.append(heading, gap = 10)
+        hint("至少保留一支笔。未固定的笔可以从调色盘临时选用。", 0)
+        val tools = listOf(Tool.PEN, Tool.HIGHLIGHTER, Tool.PENCIL, Tool.BALLPOINT, Tool.BRUSH, Tool.CHISEL, Tool.DASHED)
+        val pinned = pinnedPens()
+        val room = fullWidth - dp(if (compact) 48 else 300)
+        val perRow = (room / dp(92)).coerceIn(2, 4)
+        grid(tools.size, perRow, 7) { i ->
+            val tool = tools[i]
+            val label = checkNotNull(tool.kind).label
+            AppCompatCheckBox(context).apply {
+                text = label
+                contentDescription = "固定$label"
+                textSize = 13f
+                minHeight = dp(40)
+                isChecked = tool in pinned
+                buttonTintList = ColorStateList.valueOf(if (isChecked) brand else color(R.color.icon_dim))
+                setTextColor(if (isChecked) brand else tone)
+                background = UiKit.rippleRound(context,
+                    if (isChecked) color(R.color.tool_sel) else color(R.color.sidebar), 12f)
+                setOnClickListener {
+                    val next = if (isChecked) pinned + tool else pinned - tool
+                    if (next.isEmpty()) {
+                        isChecked = true
+                        Toast.makeText(context, "至少保留一支笔", Toast.LENGTH_SHORT).show()
+                    } else {
+                        saveRackTools(orderedTools(), next)
+                        selectedTool = -1
+                        selectedInk = -1
+                        changed(PreferenceChange.ORDER)
+                        render(true)
+                    }
+                }
+            }
+        }
+    }
+
     private fun rack() {
         toggle("显示笔栏","点顶栏右侧的折叠图标也能收起或展开",!Prefs.rackHidden) {
             Prefs.rackHidden=!it
             changed(PreferenceChange.RACK)
         }
         grid(5,if(compact) 3 else 5,4) { i ->
-            val active=Prefs.getInt("toolDock",0)==i
+            val active=Themes.dock==i
             val label=listOf("顶部","底部","悬浮","左侧","右侧")[i]
             tile(active) {
-                Prefs.putInt("toolDock",i)
+                Themes.changeDock(i)
                 changed(PreferenceChange.DOCK)
                 render(true)
             }.apply {
@@ -328,17 +416,19 @@ internal class SettingsDialog(
                 append(textView(label,13,active,if(active) brand else tone).apply {gravity=Gravity.CENTER},-1,dp(25),gap=3)
             }
         }
+        if (Themes.dock == 2) hint("拖动笔栏上的六个圆点，靠近左右边缘时竖排，靠近上下边缘时横排。")
+        managePens()
         caption("笔具顺序",20)
-        hint(if(selectedTool<0) "先点笔具，再点目标位置。靠前的笔具会优先显示。" else "点目标位置移入笔具，点原位置取消。")
-        val tools=orderedTools().filterNot { it in listOf(Tool.TEXT,Tool.HAND,Tool.LASSO) }
-        grid(tools.size,if (compact) 4 else 7,5) { i ->
+        hint(if(selectedTool<0) "先点笔具，再点目标位置。空间不足时，其余工具在调色盘中。" else "点目标位置移入笔具，点原位置取消。")
+        val tools=rackTools()
+        grid(tools.size,if (fullWidth < dp(330)) 4 else 5,5) { i ->
             ToolButtonView(context,ToolGlyph.valueOf(tools[i].name)) {
                 when {
                     selectedTool<0 -> selectedTool=i
                     else -> {
                         val order=tools.toMutableList()
                         order.add(i,order.removeAt(selectedTool))
-                        Prefs.putString("toolOrder",order.joinToString(","){it.name})
+                        saveRackTools(order + (orderedTools() - tools.toSet()), pinnedPens())
                         changed(PreferenceChange.ORDER)
                         selectedTool=-1
                     }
@@ -351,6 +441,7 @@ internal class SettingsDialog(
                 isPicked=i==selectedTool
             }
         }
+        val ink = (host as? EditorActivity)?.rackInk() ?: ink
         if(ink!=null) {
             caption("快捷色顺序",19)
             hint("依次点两个颜色，交换当前笔具的快捷色。")

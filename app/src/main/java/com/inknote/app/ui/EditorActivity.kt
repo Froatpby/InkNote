@@ -10,7 +10,6 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.PointF
 import android.graphics.RectF
-import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
@@ -21,12 +20,11 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
+import androidx.core.view.doOnLayout
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.inknote.app.App
@@ -37,13 +35,17 @@ import com.inknote.app.validSplitRatio
 import com.inknote.app.data.Exporter
 import com.inknote.app.data.Versions
 import com.inknote.app.data.LanSync
-import com.inknote.app.data.NotebookSerializer
 import com.inknote.app.data.Repo
 import com.inknote.app.data.XMindParser
 import com.inknote.app.ink.InkCanvasView
 import com.inknote.app.ink.OverlayView
+import com.inknote.app.ink.PenFeel
 import com.inknote.app.ink.PdfPages
+import com.inknote.app.ink.SelectionType
+import com.inknote.app.ink.inkColor
+import com.inknote.app.ink.selectionType
 import com.inknote.app.ink.Tool
+import com.inknote.app.ink.tool
 import com.inknote.app.model.*
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
@@ -62,9 +64,10 @@ class EditorActivity : AppearanceActivity() {
 
     companion object {
         const val EXTRA_NOTEBOOK_ID = "notebook_id"
+        internal const val EXTRA_RETURN_TO_WRONG_BOOKS = "returnToWrongBooks"
         const val EXTRA_SPLIT_XMIND_ID = "split_xmind_id"
         private const val WIDTH_SLOT_COUNT = 5
-        val openTabIds = ArrayList<String>()
+        private const val QUICK_WIDTHS = 3
 
         internal fun trialWidths(host: AppearanceActivity): FloatArray {
             val tools = (host as? EditorActivity)?.curTools ?: PaneToolState()
@@ -78,25 +81,27 @@ class EditorActivity : AppearanceActivity() {
         }
     }
 
-    private enum class SplitKind { NONE, NOTEBOOK, SAME_DOC_REF, MARKDOWN, XMIND }
+    private enum class SplitKind {
+        NONE, NOTEBOOK, SAME_DOC_REF, SAME_DOC_MAIN_REF, MARKDOWN, XMIND;
+        val comparison get() = this == SAME_DOC_REF || this == SAME_DOC_MAIN_REF
+    }
 
-    /** Per-pane tool snapshot so Left (e.g. PDF) and Right (e.g. Notebook) remember independent tools! */
     private class PaneToolState(
         var tool: Tool = Tool.PEN,
         val colorSlots: Array<IntArray> = arrayOf(
             intArrayOf(0xFF1F2430.toInt(), 0xFF2563EB.toInt(), 0xFFDC2626.toInt(), 0xFF16A34A.toInt()),
             intArrayOf(0xFF3A3F4A.toInt(), 0xFF2563EB.toInt(), 0xFFDC2626.toInt(), 0xFFEA580C.toInt()),
             intArrayOf(0x78FFE14D.toInt(), 0x786EE7B7.toInt(), 0x787DD3FC.toInt(), 0x78FDA4AF.toInt()),
-            intArrayOf(0xFF193753.toInt(),0xFF205AC5.toInt(),0xFFBA3742.toInt(),0xFF148577.toInt())
-        ).mapIndexed { i,a -> a + (if (i==2) UiKit.HL_COLORS.sliceArray(4..7) else UiKit.INK_COLORS.sliceArray(7..10)) }.toTypedArray(),
-        val activeColorSlot: IntArray = intArrayOf(0, 0, 0, 0),
-        val widthSlots: Array<FloatArray> = arrayOf(
-            floatArrayOf(0.8f, 1.5f, 2.4f, 4.0f, 6.5f),
-            floatArrayOf(0.8f, 1.5f, 2.4f, 4.0f, 6.5f),
-            floatArrayOf(8f, 13f, 19f, 27f, 36f),
-            floatArrayOf(.55f,.9f,1.4f,2f,3f),
-        ),
-        val activeWidthSlot: IntArray = intArrayOf(2, 2, 2, 2),
+            intArrayOf(0xFF193753.toInt(), 0xFF205AC5.toInt(), 0xFFBA3742.toInt(), 0xFF148577.toInt()),
+            intArrayOf(0xFF202127.toInt(), 0xFF25446C.toInt(), 0xFFB2352C.toInt(), 0xFF775137.toInt()),
+            intArrayOf(0xFF193753.toInt(), 0xFF3159B7.toInt(), 0xFFB1324D.toInt(), 0xFF087D6C.toInt()),
+            intArrayOf(0xFF2563EB.toInt(), 0xFF596376.toInt(), 0xFFD63D4A.toInt(), 0xFF12845E.toInt())
+        ).mapIndexed { i, a ->
+            a + (if (i == StrokeKind.HIGHLIGHTER.ordinal) UiKit.HL_COLORS.sliceArray(4..7) else UiKit.INK_COLORS.sliceArray(7..10))
+        }.toTypedArray(),
+        val activeColorSlot: IntArray = IntArray(StrokeKind.entries.size),
+        val widthSlots: Array<FloatArray> = StrokeKind.entries.map { it.defaultWidths }.toTypedArray(),
+        val activeWidthSlot: IntArray = IntArray(StrokeKind.entries.size) { 2 },
         var eraserPartial: Boolean = true,
         var eraserSizeDp: Float = 20f,
         var textSize: Float = 18f,
@@ -106,26 +111,34 @@ class EditorActivity : AppearanceActivity() {
         var laserColor: Int = 0xFFEF4444.toInt(),
         var beforeEraser: Tool = Tool.PEN,
         var lastInk: Tool = Tool.PEN,
+        var beforeText: Tool = Tool.PEN,
     ) {
         fun copy(): PaneToolState = PaneToolState(
             tool,
-            Array(4) { colorSlots[it].copyOf() },
+            Array(colorSlots.size) { colorSlots[it].copyOf() },
             activeColorSlot.copyOf(),
-            Array(4) { widthSlots[it].copyOf() },
+            Array(widthSlots.size) { widthSlots[it].copyOf() },
             activeWidthSlot.copyOf(),
-            eraserPartial, eraserSizeDp, textSize, textColor, tapeColor, tapeThickness, laserColor, beforeEraser, lastInk,
+            eraserPartial, eraserSizeDp, textSize, textColor, tapeColor, tapeThickness, laserColor, beforeEraser, lastInk, beforeText,
         )
 
         fun copyFrom(o: PaneToolState) {
             tool = o.tool
             beforeEraser = o.beforeEraser
             lastInk = o.lastInk
-            for (k in 0..3) {
-                o.colorSlots[k].copyInto(colorSlots[k])
-                activeColorSlot[k] = o.activeColorSlot[k]
-                o.widthSlots[k].copyInto(widthSlots[k])
-                activeWidthSlot[k] = o.activeWidthSlot[k]
-            }
+            beforeText = o.beforeText
+            for (k in StrokeKind.entries.indices) copyPenFrom(o, k)
+            copyAccessoriesFrom(o)
+        }
+
+        fun copyPenFrom(o: PaneToolState, k: Int) {
+            o.colorSlots[k].copyInto(colorSlots[k])
+            activeColorSlot[k] = o.activeColorSlot[k]
+            o.widthSlots[k].copyInto(widthSlots[k])
+            activeWidthSlot[k] = o.activeWidthSlot[k]
+        }
+
+        fun copyAccessoriesFrom(o: PaneToolState) {
             eraserPartial = o.eraserPartial; eraserSizeDp = o.eraserSizeDp
             textSize = o.textSize; textColor = o.textColor
             tapeColor = o.tapeColor; tapeThickness = o.tapeThickness; laserColor = o.laserColor
@@ -138,11 +151,15 @@ class EditorActivity : AppearanceActivity() {
         val dir: File,
         val pdf: PdfPages?,
         val canvas: InkCanvasView,
-        val overlay: OverlayView,
+        val viewport: DocumentViewport,
         val toolState: PaneToolState,
         val isReadOnlyRef: Boolean = false,
     ) {
         var dirty = false
+        val reading = ReadingTools(this@EditorActivity, canvas, { savePaneSyncAndCover(this) }, { focusRef(this,it) })
+        val retry = UiKit.saveRetry(this@EditorActivity, "笔记") {
+            if (this in currentPanes() && savePaneSyncAndCover(this)) toast("已保存到本机")
+        }.also { reading.addView(it, 0) }
         var loadedGeneration = Repo.bookGeneration(id)
         var progressOwner: String? = null
 
@@ -154,6 +171,7 @@ class EditorActivity : AppearanceActivity() {
         }
         var pendingSaveSeq: Long? = null
         var savedPage = notebook.lastPage
+        val isWorkbook=WrongBooks.source(notebook)!=null
         var coverPending = !isReadOnlyRef && !Repo.coverFile(id).exists()
         fun dispose() { canvas.undo.clear(); pdf?.close() }
     }
@@ -162,9 +180,16 @@ class EditorActivity : AppearanceActivity() {
     private var savedForExit = false
     private var rightPane: DocPane? = null
     private var rightDocId: String = ""
+    private var readerViewport: DocumentViewport? = null
     private var rightXMindLoadedAt: Long = 0L
     private var splitKind = SplitKind.NONE
-    private var splitVertical = false // false = Left/Right, true = Top/Bottom
+    private data class PreviousDocument(val id: String, val kind: SplitKind, val position: InkCanvasView.ViewPosition?)
+    private val companionId get() = rightPane?.id ?: rightDocId
+    private val previousMains = mutableMapOf<String, PreviousDocument>()
+    private val previousSecondaries = mutableMapOf<String, PreviousDocument>()
+    private val previousMain get() = previousMains[companionId]
+    private val previousSecondary get() = previousSecondaries[leftPane.id]
+    private var splitVertical = false
     private lateinit var activePane: DocPane
 
     private val canvas: InkCanvasView get() = activePane.canvas
@@ -172,17 +197,14 @@ class EditorActivity : AppearanceActivity() {
     private val nbDir: File get() = activePane.dir
     private val pdfPages: PdfPages? get() = activePane.pdf
 
-    // Top chrome
-    private lateinit var tabBarWrap: LinearLayout
-    private lateinit var tabRow: LinearLayout
     private lateinit var topBar: NotebookHeader
     private lateinit var toolBarWrap: PenRack
-    private lateinit var tabDivider: View
     private lateinit var topDivider: View
     private lateinit var toolDivider: View
 
     private val titleTv get() = topBar.title
-    private lateinit var bookmarkBtn: ImageButton
+    private lateinit var pager: PageNavigator
+    private lateinit var miniMap: CanvasMiniMap
     private lateinit var solutionButton: TextView
     private lateinit var addQuestionButton: ImageButton
 
@@ -190,13 +212,14 @@ class EditorActivity : AppearanceActivity() {
     private lateinit var redoBtn: ImageButton
     private val inputMode get() = topBar.inputMode
     private val toolBtns = LinkedHashMap<Tool, ToolButtonView>()
+    private var fixedTools = emptyList<Tool>()
     private val colorDots = ArrayList<ColorDotView>()
     private val widthDots = ArrayList<WidthDotView>()
 
-    // Workspace & split screen
     private lateinit var stageOverlayHost: FrameLayout
     private lateinit var splitContainer: LinearLayout
     private lateinit var leftHost: FrameLayout
+    private lateinit var mainReferencePager: TextView
     private lateinit var leftCanvasBox: FrameLayout
     private lateinit var leftFocusBar: View
     private lateinit var splitHandle: FrameLayout
@@ -217,31 +240,34 @@ class EditorActivity : AppearanceActivity() {
     private var splitRatio = 0.5f
     private var splitPositionsReversed = false
 
-    // Floating overlays
     private lateinit var selBar: LinearLayout
     private var barSelection: InkCanvasView.Selection? = null
     private var barHostWidth = 0
     private lateinit var selEditBtn: TextView
-    private lateinit var selWrongBtn: TextView
-    private lateinit var selCardBtn: TextView
+    private lateinit var selFilterBtn: TextView
     private lateinit var selColorBtn: TextView
+    private lateinit var selSizeBtn: TextView
     private lateinit var selCutBtn: TextView
     private lateinit var selDuplicateBtn: TextView
     private lateinit var pastePill: TextView
     private lateinit var cropBanner: LinearLayout
-    private lateinit var pagePrevBtn: TextView
-    private lateinit var pagePill: TextView
-    private lateinit var pageNextBtn: TextView
+    private lateinit var cropHint: TextView
+    private lateinit var cropJoin: TextView
+    private val continuation = CropContinuation { refreshCropStatus() }
     private lateinit var zoomPill: TextView
     private lateinit var exitFsBtn: TextView
     private var pasteTarget: Triple<Int, Float, Float>? = null
     private var cropMode = false
     private var cropSource: DocPane? = null
     private val pendingExcerpts = mutableSetOf<ImageDestination>()
-    private var scratchPad: ScratchPad? = null
+    private enum class ScratchState { CLOSED, EXPANDED, DOCKED }
+    private var scratchState = ScratchState.CLOSED
+    private val scratchPads = mutableMapOf<String, ScratchPad>()
+    private val scratchPad get() = if (::leftPane.isInitialized) scratchPads[leftPane.id] else null
+    private val scratchHost get() = leftHost
+    private lateinit var scratchHandle: ScratchHandle
     private lateinit var dropPreview: DropPreview
 
-    // Default tool state (loaded from Prefs; each pane maintains its own copy!)
     private val defaultToolState = PaneToolState()
     private val laserPalette = intArrayOf(0xFFEF4444.toInt(), 0xFF3B82F6.toInt(), 0xFF10B981.toInt(), 0xFFA855F7.toInt(),
         0xFFFF9800.toInt(),0xFFE91E63.toInt(),0xFF00BCD4.toInt(),0xFF2563EB.toInt())
@@ -286,10 +312,6 @@ class EditorActivity : AppearanceActivity() {
         val launchId = intent.getStringExtra(EXTRA_NOTEBOOK_ID) ?: run { finish(); return }
         val savedLeftId = savedInstanceState?.getString("leftId")?.takeIf { Repo.getActive(it) != null }
         val initialId = savedLeftId ?: launchId
-        savedInstanceState?.getStringArrayList("openTabIds")?.let { savedTabs ->
-            openTabIds.clear()
-            openTabIds.addAll(savedTabs.filter { Repo.getActive(it) != null })
-        }
         savedInstanceState?.getStringArrayList("draftIds")?.let { savedDrafts ->
             sessionSplitDraftIds.clear()
             sessionSplitDraftIds.addAll(savedDrafts)
@@ -302,26 +324,19 @@ class EditorActivity : AppearanceActivity() {
             pendingSavePngPage = savedInstanceState.getInt("pendingSavePngPage", 0)
         }
 
-        // Smart default split direction based on tablet orientation
         val dm = resources.displayMetrics
         splitVertical = dm.heightPixels > dm.widthPixels
 
         loadToolPrefs()
         buildUi()
-        if (!loadLeftNotebook(initialId)) {
-            if (initialId != launchId && loadLeftNotebook(launchId)) {
-                if (launchId !in openTabIds) openTabIds.add(0, launchId)
-            } else {
-                toast("无法打开笔记本")
-                finish(); return
-            }
+        if (!loadLeftNotebook(initialId) && (initialId == launchId || !loadLeftNotebook(launchId))) {
+            toast("无法打开笔记本")
+            finish(); return
         }
-        if (leftPane.id !in openTabIds) openTabIds.add(leftPane.id)
         val requestedMap = intent.getStringExtra(EXTRA_SPLIT_XMIND_ID)?.takeIf {
             savedInstanceState == null && Repo.getActive(it)?.type == EntryType.XMIND
         }
         if (requestedMap != null) openRightXMind(requestedMap) else tryRestoreSplitMemory(leftPane.id)
-        rebuildTabBar()
         updateToolUi()
         if(savedInstanceState==null && intent.getBooleanExtra("studyCrop",false)) {
             setActivePane(leftPane)
@@ -337,6 +352,7 @@ class EditorActivity : AppearanceActivity() {
                     cancelGap != null -> cancelGap?.invoke()
                     scratchPad?.visibility == View.VISIBLE -> scratchPad?.collapse()
                     cropMode -> setCropMode(false)
+                    activePane.reading.closeSearch() -> Unit
                     fullscreen -> setFullscreen(false)
                     else -> requestExitEditor()
                 }
@@ -347,7 +363,6 @@ class EditorActivity : AppearanceActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (::leftPane.isInitialized) outState.putString("leftId", leftPane.id)
-        outState.putStringArrayList("openTabIds", ArrayList(openTabIds))
         outState.putStringArrayList("draftIds", ArrayList(sessionSplitDraftIds))
         outState.putString("scan",pendingScan)
         outState.putIntArray("range",pendingRange)
@@ -368,11 +383,7 @@ class EditorActivity : AppearanceActivity() {
                 if (isFinishing || isDestroyed) return@post
                 val sel = activePane.canvas.selection ?: return@post
                 val r = activePane.canvas.selectionScreenRect(sel)
-                val locPane = IntArray(2); val locStage = IntArray(2)
-                activePane.canvas.getLocationInWindow(locPane)
-                stageOverlayHost.getLocationInWindow(locStage)
-                val mapped = RectF(r)
-                mapped.offset((locPane[0] - locStage[0]).toFloat(), (locPane[1] - locStage[1]).toFloat())
+                val mapped = activePane.canvas.boundsIn(stageOverlayHost, r)
                 positionSelectionBar(mapped)
             }
         }
@@ -391,14 +402,15 @@ class EditorActivity : AppearanceActivity() {
         }
     }, refresh = { x ->
         for (pane in currentPanes()) {
+            if (pane.isReadOnlyRef) continue
             val next = x.books[pane.id] ?: continue
             pane.savedPage = next.lastPage
             pane.coverPending = true
             pane.canvas.replaceSavedContent(next)
             pane.loadedGeneration = Repo.bookGeneration(pane.id)
-            if (pane === rightPane) rightHeaderTitle.text = next.title
+            if (pane === rightPane) updateRightTitle(pane)
         }
-        refreshTopBarForActivePane(); rebuildTabBar()
+        refreshTopBarForActivePane()
     })
     private val liveTick = Runnable { exchangeEditor(false) }
     private fun scheduleLive(delay: Long) {
@@ -459,10 +471,14 @@ class EditorActivity : AppearanceActivity() {
     override fun onResume() {
         super.onResume()
         if (::leftPane.isInitialized && !isFinishing) {
+            arrangeTools()
             updateInputMode()
             if ((toolBarWrap.visibility == View.VISIBLE) != (!fullscreen && !Prefs.rackHidden)) updateRackVisibility()
             foreground = true
+            readerViewport?.turns = DocumentRotation.read(rightDocId)
             for (pane in currentPanes()) {
+                pane.viewport.turns = DocumentRotation.read(pane.id)
+                if (pane.isReadOnlyRef) continue
                 if (!pane.dirty && pane.pendingSaveSeq == null && pane.loadedGeneration != Repo.bookGeneration(pane.id)) {
                     val latest = Repo.loadNotebook(pane.id)
                     if (latest != null && latest.pdfFile == pane.notebook.pdfFile) {
@@ -493,8 +509,9 @@ class EditorActivity : AppearanceActivity() {
     override fun onPause() {
         foreground = false; App.main.removeCallbacks(liveTick)
         super.onPause()
+        if (::leftPane.isInitialized) leftPane.saveSplitPage()
         rightPane?.saveSplitPage()
-        scratchPad?.save()
+        scratchPads.values.forEach { it.save() }
         saveBy = 0L
         App.main.removeCallbacks(autoSaveRunnable)
         persistCurrentSplitMemory()
@@ -524,7 +541,6 @@ class EditorActivity : AppearanceActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    // ========================================================================= UI Build
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
@@ -533,30 +549,8 @@ class EditorActivity : AppearanceActivity() {
             setBackgroundColor(UiKit.color(this@EditorActivity, R.color.bar))
         }
 
-        // ---- 1. Multi-Tab Strip
-        tabBarWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(UiKit.color(this@EditorActivity, R.color.sidebar))
-            setPadding(UiKit.dp(this@EditorActivity, 6f), UiKit.dp(this@EditorActivity, 4f), UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 4f))
-        }
-        val tabScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        tabScroll.addView(tabRow)
-        tabBarWrap.addView(tabScroll)
-        root.addView(tabBarWrap)
-
-        tabDivider = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this@EditorActivity, 1f))
-            setBackgroundColor(UiKit.color(this@EditorActivity, R.color.bar_line))
-        }
-        root.addView(tabDivider)
-
         topBar = NotebookHeader(this,
-            back = { requestExitEditor() }, open = ::showOpenTabPicker, rename = { promptRename(leftPane) },
+            back = { requestExitEditor() }, open = ::showNotebookPicker, rename = { promptRename(leftPane) },
             sync = ::showEditorSync, menu = ::openCommands,
             split = { if (splitKind != SplitKind.NONE) showSplitActiveMenu(it) else showSplitPicker() },
             scratch = ::toggleScratch,
@@ -579,26 +573,15 @@ class EditorActivity : AppearanceActivity() {
         }
         root.addView(topDivider)
 
-        // ---- 3. Pen Tool Bar
-        toolBarWrap = PenRack(this)
+        toolBarWrap = PenRack(this, ::positionReadingTools)
         undoBtn = UiKit.iconBtn(this, R.drawable.ic_undo, "撤销") { canvas.undoAction() }
         redoBtn = UiKit.iconBtn(this, R.drawable.ic_redo, "重做") { canvas.redoAction() }
-        fun addTool(t: Tool, glyph: ToolGlyph) {
-            toolBtns[t] = ToolButtonView(this, glyph) { onToolClicked(t, it) }
+        for (tool in Tool.entries) {
+            toolBtns[tool] = ToolButtonView(this, ToolGlyph.valueOf(tool.name)) { onToolClicked(tool, it) }
         }
-        addTool(Tool.PEN, ToolGlyph.PEN)
-        addTool(Tool.HIGHLIGHTER, ToolGlyph.HIGHLIGHTER)
-        addTool(Tool.ERASER, ToolGlyph.ERASER)
-        addTool(Tool.LASSO, ToolGlyph.LASSO)
-        addTool(Tool.PENCIL, ToolGlyph.PENCIL)
-        addTool(Tool.TEXT, ToolGlyph.TEXT)
-        addTool(Tool.HAND, ToolGlyph.HAND)
-        addTool(Tool.BALLPOINT, ToolGlyph.BALLPOINT)
-        addTool(Tool.TAPE, ToolGlyph.TAPE)
-        addTool(Tool.LASER, ToolGlyph.LASER)
 
         for (i in 0 until 8) {
-            val dot = ColorDotView(this, 28f).apply {
+            val dot = ColorDotView(this, 32f).apply {
                 contentDescription = "快捷颜色 ${i + 1}"
                 setOnClickListener { onColorSlotClicked(i) }
                 setOnLongClickListener {
@@ -609,8 +592,8 @@ class EditorActivity : AppearanceActivity() {
             colorDots.add(dot)
             toolBarWrap.colors.addView(dot)
         }
-        for (i in 0 until WIDTH_SLOT_COUNT) {
-            val dot = WidthDotView(this, 28f).apply {
+        for (i in 0 until QUICK_WIDTHS) {
+            val dot = WidthDotView(this, 32f).apply {
                 contentDescription = "笔画粗细 ${i + 1}"
                 setOnClickListener { onWidthSlotClicked(i, it) }
             }
@@ -618,12 +601,9 @@ class EditorActivity : AppearanceActivity() {
             toolBarWrap.widths.addView(dot)
         }
 
-        val extra = ToolButtonView(this, ToolGlyph.CASE, ::openPenCase)
-        val palette = UiKit.iconBtn(this, R.drawable.ic_palette, "颜色与粗细", 38f, 9f) {
-            if (toolBarWrap.compactColors) openInkOptions(it) else customToolColor()
-        }
+        val palette = UiKit.iconBtn(this, R.drawable.ic_palette, "颜色与粗细", 38f, 9f, ::openInkOptions)
         updateInputMode()
-        toolBarWrap.setup(dragHandle(), undoBtn, redoBtn, extra, palette,
+        toolBarWrap.setup(undoBtn, redoBtn, palette,
             select = { onToolClicked(Tool.LASSO, it) }, browse = { onToolClicked(Tool.HAND, it) })
         root.addView(toolBarWrap)
 
@@ -633,7 +613,6 @@ class EditorActivity : AppearanceActivity() {
         }
         root.addView(toolDivider)
 
-        // ---- 4. Split-Screen Workspace
         stageOverlayHost = FrameLayout(this).apply {
             setBackgroundColor(UiKit.color(this@EditorActivity, R.color.desk))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -657,8 +636,18 @@ class EditorActivity : AppearanceActivity() {
         }
         leftHost.addView(leftCanvasBox)
         leftHost.addView(leftFocusBar)
+        mainReferencePager = UiKit.pillText(this, "原文 · 只读") {
+            if (leftPane.isReadOnlyRef && !leftPane.canvas.isInfinite) showJumpToPageDialog(leftPane)
+        }.apply {
+            visibility = View.GONE
+            background = UiKit.rippleRound(context, UiKit.color(context, R.color.bar), 16f)
+            layoutParams = FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.START).apply {
+                marginStart = UiKit.dp(this@EditorActivity, 8f)
+                topMargin = UiKit.dp(this@EditorActivity, 8f)
+            }
+        }
+        leftHost.addView(mainReferencePager)
 
-        // Resizable Split Handle (works both Horizontally and Vertically + Double-Tap resets 1:1!)
         splitGrip = View(this).apply {
             background = UiKit.roundBg(UiKit.color(this@EditorActivity, R.color.icon_dim), UiKit.dpF(this@EditorActivity, 2f))
         }
@@ -714,7 +703,6 @@ class EditorActivity : AppearanceActivity() {
             }
         }
 
-        // Right / Bottom Split Pane
         rightHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.color(this@EditorActivity, R.color.desk))
@@ -745,7 +733,6 @@ class EditorActivity : AppearanceActivity() {
             }
         }
 
-        // Compact Pager Capsule: [ ‹  313/317  › ] — Prev / Jump-to-page / Next
         rightPagerBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -802,7 +789,6 @@ class EditorActivity : AppearanceActivity() {
         rightPagerBox.addView(rightPageJumpBtn)
         rightPagerBox.addView(rightNextBtn)
 
-        // Subtle divider + compact right-pane edit actions (Undo / Redo / Add Page)
         rightEditDivider = View(this).apply {
             setBackgroundColor(UiKit.color(this@EditorActivity, R.color.bar_line))
             layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@EditorActivity, 1f), UiKit.dp(this@EditorActivity, 16f)).apply {
@@ -885,14 +871,16 @@ class EditorActivity : AppearanceActivity() {
         dropPreview = DropPreview(this)
         stageOverlayHost.addView(dropPreview, FrameLayout.LayoutParams(-1,-1))
         splitContainer.addOnLayoutChangeListener { _,l,t,r,b,ol,ot,or,ob ->
-            if (splitKind != SplitKind.NONE && (r-l != or-ol || b-t != ob-ot)) {
-                val next = limitedRatio(splitRatio)
-                if (next != splitRatio) { splitRatio = next; resizePanes() }
-                scratchPad?.fit(leftHost)
+            if (r-l != or-ol || b-t != ob-ot) {
+                if (splitKind != SplitKind.NONE) {
+                    val next = limitedRatio(splitRatio)
+                    if (next != splitRatio) { splitRatio = next; resizePanes() }
+                }
+                scratchPad?.takeIf { it.visibility == View.VISIBLE }?.fit(scratchHost)
+                scratchHandle.position()
             }
         }
 
-        // Floating selection actions
         selBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -912,27 +900,39 @@ class EditorActivity : AppearanceActivity() {
         }
         selEditBtn = selAction("编辑") {
             val selected = canvas.selection ?: return@selAction
+            if (selected.items.all { it is Stroke }) {
+                val target = activePane
+                HandwrittenFormula(this,selected.items.filterIsInstance<Stroke>(),target.viewport.turns) { expression ->
+                    if (target === activePane && canvas.selection === selected)
+                        editFigure(target,"plot",selected.page,formula = expression)
+                }.show()
+                return@selAction
+            }
             when (val item = selected.items.singleOrNull()) {
                 is TextItem -> {
                     canvas.clearSelection()
                     showTextDialog(selected.page, item, item.x, item.y)
                 }
-                is ImageItem -> editPhoto(File(nbDir, item.fileName), item, selected.page)
+                is ImageItem -> {
+                    val spec = StudyFigures.spec(item)
+                    if (spec != null) editFigure(activePane, spec.optString("kind"), selected.page, item)
+                    else editPhoto(File(nbDir, item.fileName), item, selected.page)
+                }
                 else -> Unit
             }
         }
-        selWrongBtn = selAction("加入错题本", UiKit.color(this, R.color.brand)) { editStudySelection(Study.Kind.WRONG) }
-        selCardBtn = selAction("制作复习卡片", UiKit.color(this, R.color.brand)) { editStudySelection(Study.Kind.REVIEW) }
+        selFilterBtn = selAction("筛选", UiKit.color(this, R.color.brand)) { showSelectionFilter(it) }
         selColorBtn = selAction("改色") { showRecolorPopup() }
+        selSizeBtn = selAction("字号") { showSelectionSize() }
         selCutBtn = selAction("剪切") { canvas.cutSelection(); toast("已剪切") }
         selDuplicateBtn = selAction("再制") { canvas.duplicateSelection() }
         selBar.addView(selEditBtn)
+        selBar.addView(selFilterBtn)
         selBar.addView(selColorBtn)
+        selBar.addView(selSizeBtn)
         selBar.addView(selAction("复制") { canvas.copySelection(); toast("已复制，套索点空白处可粘贴") })
         selBar.addView(selCutBtn)
         selBar.addView(selDuplicateBtn)
-        selBar.addView(selWrongBtn)
-        selBar.addView(selCardBtn)
         selBar.addView(selAction("资料", UiKit.color(this, R.color.brand)) { selectionMenu(it) })
         selBar.addView(selAction("删除", UiKit.color(this, R.color.danger)) { canvas.deleteSelection() })
         stageOverlayHost.addView(selBar)
@@ -958,13 +958,23 @@ class EditorActivity : AppearanceActivity() {
                 topMargin=dp(10);bottomMargin=dp(10)
             }
             addView(ctx.command("取消") { setCropMode(false) }.apply { textSize=13f })
-            addView(TextView(ctx).apply {
-                text="拖动四边或四角调整"
+            cropHint = TextView(ctx).apply {
                 textSize=12f
                 gravity=Gravity.CENTER
+                isSingleLine=true
                 setTextColor(UiKit.color(ctx,R.color.icon_dim))
                 setPadding(dp(9),0,dp(16),0)
-            },LinearLayout.LayoutParams(-2,-2,1f))
+            }
+            addView(cropHint,LinearLayout.LayoutParams(-2,-2,1f))
+            cropJoin = ctx.command("") {
+                val source = continuation.current ?: cropSource?.canvas
+                if (source == null) toast("请先框选题目的第一段")
+                else continuation.toggle(source,::toast)
+            }.apply {
+                textSize = 13f
+                setTextColor(UiKit.color(ctx,R.color.brand))
+            }
+            addView(cropJoin)
             addView(ctx.command("完成摘录") {
                 cropSource?.canvas?.confirmCropCapture(::toast) ?: toast("请先框选摘录区域")
             }.apply {
@@ -976,75 +986,32 @@ class EditorActivity : AppearanceActivity() {
         }
         stageOverlayHost.addView(cropBanner)
 
-        // Bottom-right HUD (Zoom pill + [ ‹ | 1 / N | › ] Page Navigation Capsule)
         val hud = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            gravity = Gravity.END
+            val shadow = UiKit.dp(context, 9f)
+            setPadding(shadow, shadow, shadow, shadow)
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
-                marginEnd = UiKit.dp(this@EditorActivity, 16f)
-                bottomMargin = UiKit.dp(this@EditorActivity, 14f)
+                marginEnd = UiKit.dp(this@EditorActivity, 16f) - shadow
+                bottomMargin = UiKit.dp(this@EditorActivity, 14f) - shadow
             }
         }
-        zoomPill = UiKit.pillText(this, "100%") { canvas.zoomToFit() }.apply { visibility = View.GONE }
-        hud.addView(zoomPill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = UiKit.dp(this@EditorActivity, 8f) })
-
-        val pagerCapsule = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = UiKit.roundBg(
-                UiKit.color(this@EditorActivity, R.color.bar),
-                UiKit.dpF(this@EditorActivity, 18f),
-                UiKit.color(this@EditorActivity, R.color.bar_line),
-                UiKit.dp(this@EditorActivity, 1f),
-            )
-            elevation = UiKit.dpF(this@EditorActivity, 2f)
-            setPadding(UiKit.dp(this@EditorActivity, 3f), UiKit.dp(this@EditorActivity, 2f), UiKit.dp(this@EditorActivity, 3f), UiKit.dp(this@EditorActivity, 2f))
-        }
-        pagePrevBtn = TextView(this).apply {
-            text = "‹"
-            contentDescription = "上一页"
-            tooltipText = "上一页"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(UiKit.color(this@EditorActivity, R.color.icon))
-            paint.isFakeBoldText = true
-            background = UiKit.rippleRound(this@EditorActivity, Color.TRANSPARENT, 14f)
-            layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@EditorActivity, 32f), UiKit.dp(this@EditorActivity, 30f))
-            setOnClickListener { canvas.prevPage(animated = true) }
-        }
-        pagePill = TextView(this).apply {
-            text = "1 / 1"
-            contentDescription = "页面管理（长按跳转页码）"
-            tooltipText = "点击页面管理，长按跳转页码"
-            gravity = Gravity.CENTER
+        val actions = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        zoomPill = UiKit.pillText(this, "100%") { canvas.zoomToFit() }.apply {
+            visibility = View.GONE
             isSingleLine = true
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(UiKit.color(this@EditorActivity, R.color.icon))
-            paint.isFakeBoldText = true
-            setPadding(UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 4f), UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 4f))
-            background = UiKit.rippleRound(this@EditorActivity, Color.TRANSPARENT, 14f)
-            setOnClickListener { if (!canvas.isInfinite) openPageOverview() else canvas.fitInfiniteContent() }
-            setOnLongClickListener {
-                if (!canvas.isInfinite) { showJumpToPageDialog(activePane); true } else false
-            }
+            fontFeatureSettings = "tnum"
         }
-        pageNextBtn = TextView(this).apply {
-            text = "›"
-            contentDescription = "下一页"
-            tooltipText = "下一页"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(UiKit.color(this@EditorActivity, R.color.icon))
-            paint.isFakeBoldText = true
-            background = UiKit.rippleRound(this@EditorActivity, Color.TRANSPARENT, 14f)
-            layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@EditorActivity, 32f), UiKit.dp(this@EditorActivity, 30f))
-            setOnClickListener { canvas.nextPage(animated = true) }
-        }
-        bookmarkBtn = UiKit.iconBtn(this, R.drawable.ic_mark, "书签标记（长按命名）", 32f, 7f) {
-            toggleBookmark()
-        }.apply {
-            setOnLongClickListener { promptBookmarkLabel(canvas.currentPageIndex()); true }
-        }
+        val zoomWidth = with(zoomPill) { kotlin.math.ceil(paint.measureText("1200%")).toInt() + paddingLeft + paddingRight }
+        actions.addView(zoomPill, LinearLayout.LayoutParams(zoomWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = UiKit.dp(this@EditorActivity, 6f)
+        })
+
+        pager = PageNavigator(this, { canvas }, ::openPageOverview, { showJumpToPageDialog(activePane) },
+            ::toggleBookmark, { promptBookmarkLabel(canvas.currentPageIndex()) })
+        miniMap = CanvasMiniMap(this)
         addQuestionButton=UiKit.iconBtn(this,R.drawable.ic_note_insert,"添加错题",36f,8f) {
             val origin=WrongBooks.source(notebook) ?: return@iconBtn
             if (currentPanes().all { savePaneSyncAndCover(it) }) {
@@ -1069,14 +1036,17 @@ class EditorActivity : AppearanceActivity() {
             setTextColor(UiKit.color(context,R.color.brand))
             paint.isFakeBoldText=true
         }
-        pagerCapsule.addView(addQuestionButton)
-        pagerCapsule.addView(solutionButton)
-        pagerCapsule.addView(bookmarkBtn)
-        pagerCapsule.addView(pagePrevBtn)
-        pagerCapsule.addView(pagePill)
-        pagerCapsule.addView(pageNextBtn)
-        hud.addView(pagerCapsule)
+        actions.addView(addQuestionButton)
+        actions.addView(solutionButton)
+        hud.addView(actions)
+        hud.addView(pager.view)
+        hud.addView(miniMap)
         stageOverlayHost.addView(hud)
+        scratchHandle = ScratchHandle(this).apply {
+            setOnClickListener { openScratch() }
+            setOnLongClickListener { closeScratch(); true }
+        }
+        stageOverlayHost.addView(scratchHandle)
 
         exitFsBtn = UiKit.pillText(this, "退出全屏") { setFullscreen(false) }.apply {
             visibility = View.GONE
@@ -1088,12 +1058,14 @@ class EditorActivity : AppearanceActivity() {
         stageOverlayHost.addView(exitFsBtn)
 
         root.addView(stageOverlayHost)
-        stageOverlayHost.addOnLayoutChangeListener { host,_,_,_,_,_,_,_,_ ->
-            if (toolBarWrap.parent === host && toolBarWrap.isShown) {
-                toolBarWrap.x = toolBarWrap.x.coerceIn(0f, maxOf(0,host.width-toolBarWrap.width).toFloat())
-                toolBarWrap.y = toolBarWrap.y.coerceIn(0f, maxOf(0,host.height-toolBarWrap.height).toFloat())
-            }
+        val alignRack = View.OnLayoutChangeListener { _,_,_,_,_,_,_,_,_ ->
+            toolBarWrap.placeFloating()
+            positionReadingTools()
         }
+        toolBarWrap.addOnLayoutChangeListener(alignRack)
+        stageOverlayHost.addOnLayoutChangeListener(alignRack)
+        hud.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> positionReadingTools() }
+        applyStudio()
         applyDock()
         arrangeTools()
         UiKit.applySystemBarInsets(root)
@@ -1101,7 +1073,6 @@ class EditorActivity : AppearanceActivity() {
         applySplitLayout()
     }
 
-    // ========================================================================= Pane & Tab Management
 
     private fun isActivePane(pane: DocPane): Boolean = ::activePane.isInitialized && activePane === pane
 
@@ -1131,44 +1102,68 @@ class EditorActivity : AppearanceActivity() {
         }
         cv.overlay = ov
         host.removeAllViews()
-        host.addView(cv)
-        host.addView(ov)
-
-        val pane = DocPane(id, nb, dir, pdf, cv, ov, initialTools, readOnlyRef)
+        val surface = FrameLayout(this).apply {
+            addView(cv)
+            addView(ov)
+        }
+        val viewport = DocumentViewport(surface, id).apply {
+            cv.setPageTurns(turns)
+            onTurn = cv::setPageTurns
+        }
+        host.addView(viewport)
+        val pane = DocPane(id, nb, dir, pdf, cv, viewport, initialTools, readOnlyRef)
+        host.addView(pane.reading)
+        pane.reading.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> positionReadingTools() }
+        viewport.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> positionReadingTools() }
         applyToolStateToCanvas(cv, pane.toolState)
         pane.progressOwner = progressOwner
         cv.setDocument(nb, dir, pdf, progressOwner?.let { Prefs.readSplitPage(it, id) })
         cv.listener = object : InkCanvasView.Listener {
+            override fun onFigureEdit(page: Int, image: ImageItem) {
+                val spec = StudyFigures.spec(image) ?: return
+                if (!readOnlyRef && pane === activePane) editFigure(pane, spec.optString("kind"), page, image)
+            }
             override fun onSelectionDrag(s: InkCanvasView.Selection, x: Float, y: Float, grip: PointF, drop: Boolean): Boolean =
                 dragBetweenPanes(pane, s, x, y, grip, drop)
             override fun onDragEnd() = dropPreview.endDrag()
             override fun onCanvasTouched() {
                 if (dropPreview.visibility == View.VISIBLE) dropPreview.clear()
                 if (cropMode && cropSource !== pane) {
-                    cropSource?.canvas?.apply { cropCaptureMode = false; cropCaptureMode = true }
+                    cropSource?.canvas?.clearCropFrame()
                     cropSource = pane
+                    refreshCropStatus()
                 }
                 if (!readOnlyRef && !isActivePane(pane)) setActivePane(pane)
             }
+            override fun hasSavedCrop() = continuation.current != null
+            override fun onCropStatusChanged(status: InkCanvasView.CropStatus?) {
+                if (cropMode && cropSource === pane) refreshCropStatus()
+            }
             override fun onCropFrameChanged(screenRect: RectF) {
                 if (!cropMode || cropSource !== pane) return
-                val location = cv.originIn(stageOverlayHost)
-                val top = screenRect.top+location.y
-                val bottom = screenRect.bottom+location.y
+                val frame = cv.boundsIn(stageOverlayHost, screenRect)
+                val top = frame.top
+                val bottom = frame.bottom
                 val reserve = cropBanner.height + UiKit.dp(this@EditorActivity,34f)
-                positionCropActions(top < reserve && (top+bottom)/2 < stageOverlayHost.height/2)
+                val height = stageOverlayHost.height
+                val bottomHandleVisible = bottom in (height - reserve).toFloat()..height.toFloat()
+                positionCropActions(!bottomHandleVisible && top < reserve && (top+bottom)/2 < height/2)
             }
             override fun cropDestinationError(pageIndex: Int): String? {
+                continuation.error(cv,pageIndex)?.let { return it }
                 val receiver = if (pane.isReadOnlyRef) opposite(pane) else pane
                 if (receiver == null || receiver.canvas.readOnly) return "请先打开可编辑的笔记"
-                val index = if (receiver === pane) pageIndex else receiver.canvas.currentPageIndex()
+                val index = if (receiver === pane) continuation.firstPageIndex ?: pageIndex else receiver.canvas.currentPageIndex()
                 val page = receiver.notebook.pages.getOrNull(index) ?: return "目标页面已变更，请重新框选"
                 return if (page.canInsert()) null else "请先切换到可编辑的图层"
             }
-            override fun onCropCaptured(pageIndex: Int, pageRect: RectF) {
-                handleCropCaptured(pane, pageIndex, pageRect)
-            }
+            override fun onCropRegions(regions: List<Pair<Int, RectF>>) =
+                continuation.accept(cv,regions) { selected ->
+                    handleCropCaptured(pane, selected)
+                    true
+                }
             override fun onPageInfo(current: Int, total: Int) {
+                if (pane.isReadOnlyRef && ::leftPane.isInitialized && pane === leftPane) updateReferencePager()
                 if (rightPane === pane) {
                     updateRightPagerUi(pane, current, total)
                 }
@@ -1185,12 +1180,7 @@ class EditorActivity : AppearanceActivity() {
                 if (!isActivePane(pane)) return
                 pastePill.visibility = View.GONE
                 if (screenRect == null) { barSelection = null; selBar.visibility = View.GONE; return }
-                val locPane = IntArray(2); val locStage = IntArray(2)
-                pane.canvas.getLocationInWindow(locPane)
-                stageOverlayHost.getLocationInWindow(locStage)
-                val mapped = RectF(screenRect)
-                mapped.offset((locPane[0] - locStage[0]).toFloat(), (locPane[1] - locStage[1]).toFloat())
-                positionSelectionBar(mapped)
+                positionSelectionBar(pane.canvas.boundsIn(stageOverlayHost, screenRect))
             }
             override fun onTextRequest(pageIndex: Int, existing: TextItem?, x: Float, y: Float) {
                 if (readOnlyRef) return
@@ -1201,11 +1191,9 @@ class EditorActivity : AppearanceActivity() {
                 if (readOnlyRef) return
                 setActivePane(pane)
                 if (InkCanvasView.clipboard.isEmpty()) { pastePill.visibility = View.GONE; return }
-                val locPane = IntArray(2); val locStage = IntArray(2)
-                pane.canvas.getLocationInWindow(locPane)
-                stageOverlayHost.getLocationInWindow(locStage)
-                val mx = sx + (locPane[0] - locStage[0])
-                val my = sy + (locPane[1] - locStage[1])
+                val point = pane.canvas.pointIn(stageOverlayHost, sx, sy)
+                val mx = point.x
+                val my = point.y
                 pasteTarget = Triple(pageIndex, x, y)
                 pastePill.visibility = View.VISIBLE
                 pastePill.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
@@ -1238,43 +1226,86 @@ class EditorActivity : AppearanceActivity() {
         return pane
     }
 
-    private fun loadLeftNotebook(id: String): Boolean {
+    private fun loadLeftNotebook(id: String, keepCompanion: Boolean = false, asReference: Boolean = false): Boolean {
         if (::leftPane.isInitialized && leftPane.id == id) return true
         rightPane?.takeIf { (it.id == id || it.canvas.undo.hasSharedMoves) && !it.isReadOnlyRef }?.let {
             if (!savePaneSyncAndCover(it)) return false
         }
         val nb = Repo.loadNotebook(id) ?: return false
-        if (scratchPad?.save() == false) return false
+        if (::leftPane.isInitialized && scratchPads[leftPane.id]?.save() == false) return false
         if (::leftPane.isInitialized) {
             if (!savePaneSyncAndCover(leftPane)) return false
+            dropPreview.clear()
             if (cropMode) setCropMode(false)
+            leftPane.saveSplitPage()
             leftPane.dispose()
         }
-        val pane = createDocPane(id, leftCanvasBox, preloadedNb = nb) ?: return false
+        val pane = createDocPane(id, leftCanvasBox, readOnlyRef = asReference,
+            preloadedNb = nb, progressOwner = if (asReference) id else null) ?: return false
         rightPane?.let { right ->
             right.saveSplitPage()
-            if (!right.isReadOnlyRef && right.id != id) {
+            if (asReference) {
+                right.progressOwner = null
+                right.canvas.trackNotebookPage(true)
+                splitKind = SplitKind.SAME_DOC_MAIN_REF
+                rightDocId = ""
+            } else if (!right.isReadOnlyRef && right.id != id) {
+                if (splitKind == SplitKind.SAME_DOC_MAIN_REF) {
+                    right.canvas.trackNotebookPage(false)
+                    splitKind = SplitKind.NOTEBOOK
+                    rightDocId = right.id
+                }
                 right.progressOwner = id
-                right.canvas.restoreSplitPage(Prefs.readSplitPage(id, right.id))
+                if (!keepCompanion) right.canvas.restoreSplitPage(Prefs.readSplitPage(id, right.id))
             }
         }
-        scratchPad?.let { stageOverlayHost.removeView(it) }
-        scratchPad = null
         leftPane = pane
+        topBar.returnToStudy(WrongBooks.source(nb)!=null)
+        rightPane?.let { updateRightTitle(it) }
         setActivePane(pane)
         return true
     }
 
-    private fun setActivePane(pane: DocPane) {
+    private fun setActivePane(requested: DocPane) {
+        val pane = if (requested.isReadOnlyRef) {
+            opposite(requested)?.takeUnless { it.isReadOnlyRef } ?: return
+        } else requested
         if (::activePane.isInitialized && activePane !== pane) activePane.canvas.clearSelection()
         activePane = pane
+        scratchPads.entries.removeAll { (id, pad) ->
+            if (id == leftPane.id) return@removeAll false
+            pad.visibility = View.GONE
+            stageOverlayHost.removeView(pad)
+            if (!pad.save()) return@removeAll false
+            pad.cv.undo.clear()
+            true
+        }
+        if (scratchState == ScratchState.EXPANDED && scratchPad?.parent == null) showScratch()
         selBar.visibility = View.GONE
         pastePill.visibility = View.GONE
         updatePaneIndicators()
         refreshTopBarForActivePane()
     }
 
+    private fun updateReferencePager() {
+        val visible = leftPane.isReadOnlyRef && splitKind == SplitKind.SAME_DOC_MAIN_REF
+        mainReferencePager.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) return
+        val cv = leftPane.canvas
+        mainReferencePager.text = if (cv.isInfinite) "原文 · 只读"
+            else "原文 · 只读  " + formatPageRange(leftPane,cv.currentPageIndex(),cv.pageCount,true)
+    }
+
+    private fun updateRightTitle(pane: DocPane) {
+        rightHeaderTitle.text = pane.notebook.title + when {
+            pane.isReadOnlyRef -> "（对照只读）"
+            splitKind == SplitKind.SAME_DOC_MAIN_REF -> "（副屏可编辑）"
+            else -> ""
+        }
+    }
+
     private fun updatePaneIndicators() {
+        updateReferencePager()
         val isSplit = splitKind != SplitKind.NONE
         leftFocusBar.visibility = if (isSplit && isActivePane(leftPane)) View.VISIBLE else View.GONE
         rightFocusBar.visibility = if (isSplit && rightPane != null && !rightPane!!.isReadOnlyRef && isActivePane(rightPane!!)) View.VISIBLE else View.INVISIBLE
@@ -1285,6 +1316,8 @@ class EditorActivity : AppearanceActivity() {
         val inf = nb.isInfiniteCanvas
         titleTv.text = leftPane.notebook.title
         topBar.document(inf)
+        scratchPad?.let(::updateScratchTargets)
+        topBar.updateScratch(scratchState != ScratchState.CLOSED)
         updateCropPillStyle()
         updateMainPagerUi(activePane, activePane.canvas.currentPageIndex(), nb.pages.size)
         updateBookmarkIcon()
@@ -1317,21 +1350,10 @@ class EditorActivity : AppearanceActivity() {
         fun isQuestion(i:Int)=pane.notebook.pages.getOrNull(i)?.let { WrongBooks.key(it,pane.id)!=null }==true
         val question=isQuestion(current) || (pane.notebook.layoutMode==LayoutMode.HORIZONTAL_DOUBLE && isQuestion(current xor 1))
         solutionButton.visibility=if(question) View.VISIBLE else View.GONE
-        addQuestionButton.visibility=solutionButton.visibility
-        bookmarkBtn.visibility = if (pane.canvas.isInfinite) View.GONE else View.VISIBLE
-        if (pane.canvas.isInfinite) {
-            pagePrevBtn.visibility = View.GONE
-            pageNextBtn.visibility = View.GONE
-            pagePill.text = "∞ 无限画布"
-            return
-        }
-        pagePrevBtn.visibility = View.VISIBLE
-        pageNextBtn.visibility = View.VISIBLE
-        pagePill.text = formatPageRange(pane, current, total, compact = false)
-        val hasPrev = pane.canvas.hasPrevPage()
-        val hasNext = pane.canvas.hasNextPage()
-        pagePrevBtn.isEnabled = hasPrev; pagePrevBtn.alpha = if (hasPrev) 1f else 0.28f
-        pageNextBtn.isEnabled = hasNext; pageNextBtn.alpha = if (hasNext) 1f else 0.28f
+        addQuestionButton.visibility=if(question || pane.isWorkbook) View.VISIBLE else View.GONE
+        miniMap.bind(pane.canvas.takeIf { it.isInfinite && pane.id !in sessionSplitDraftIds }, pane.viewport.turns)
+        pager.view.visibility = if (pane.canvas.isInfinite) View.GONE else View.VISIBLE
+        if (!pane.canvas.isInfinite) pager.update(formatPageRange(pane, current, total, compact = false), total)
     }
 
     private fun updateRightPagerUi(pane: DocPane, current: Int, total: Int) {
@@ -1351,74 +1373,11 @@ class EditorActivity : AppearanceActivity() {
         if (pane.canvas.isInfinite) return
         val total = pane.notebook.pages.size
         if (total <= 1) { toast("当前文档仅有 1 页"); return }
-        val cur = pane.canvas.currentPageIndex()
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 12f), UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 4f))
-        }
-        val edit = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            imeOptions = EditorInfo.IME_ACTION_GO
-            hint = "输入页码（1 ~ $total）"
-            setText("${cur + 1}")
-            selectAll()
-            isSingleLine = true
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-        }
-        box.addView(edit)
-
-        var dialog: AlertDialog? = null
-        fun jumpTo(targetOneBased: Int): Boolean {
-            if (targetOneBased !in 1..total) {
-                toast("请输入 1 ~ $total 之间的页码")
-                return false
-            }
-            pane.canvas.scrollToPage(targetOneBased - 1, animated = false)
-            dialog?.dismiss()
-            return true
-        }
-
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, UiKit.dp(this@EditorActivity, 10f), 0, 0)
-        }
-        fun quickChip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-            text = label
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(UiKit.color(this@EditorActivity, R.color.icon))
-            setPadding(UiKit.dp(this@EditorActivity, 12f), UiKit.dp(this@EditorActivity, 6f), UiKit.dp(this@EditorActivity, 12f), UiKit.dp(this@EditorActivity, 6f))
-            background = UiKit.rippleRound(this@EditorActivity, UiKit.color(this@EditorActivity, R.color.sidebar), 12f, UiKit.color(this@EditorActivity, R.color.bar_line), 1f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = UiKit.dp(this@EditorActivity, 6f) }
-            setOnClickListener { onClick() }
-        }
-        quickRow.addView(quickChip("首页 (1)") { jumpTo(1) })
-        quickRow.addView(quickChip("上一页") { pane.canvas.prevPage(animated = false); dialog?.dismiss() })
-        quickRow.addView(quickChip("下一页") { pane.canvas.nextPage(animated = false); dialog?.dismiss() })
-        quickRow.addView(quickChip("末页 ($total)") { jumpTo(total) }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
-        box.addView(quickRow)
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("跳转到指定页（共 $total 页）")
-            .setView(box)
-            .setPositiveButton("跳转") { _, _ ->
-                val n = edit.text.toString().trim().toIntOrNull()
-                if (n != null) jumpTo(n) else toast("请输入有效页码")
-            }
-            .setNegativeButton("取消", null)
-            .create()
-        dialog = dlg
-        edit.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                val n = edit.text.toString().trim().toIntOrNull()
-                if (n != null) jumpTo(n) else toast("请输入有效页码")
-                true
-            } else false
-        }
-        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
-        dlg.show()
-        edit.requestFocus()
+        val editable = isActivePane(pane) && !pane.isReadOnlyRef
+        showPagePicker(pane.canvas, total, pane.reading::jump,
+            if (editable) ::openPageOverview else null,
+            if (editable) ::toggleBookmark else null,
+            if (editable) ({ promptBookmarkLabel(pane.canvas.currentPageIndex()) }) else null)
     }
 
     private fun updateZoomPill(ratio: Float) {
@@ -1427,96 +1386,30 @@ class EditorActivity : AppearanceActivity() {
             zoomPill.tag = pct
             zoomPill.text = "$pct%"
         }
-        zoomPill.visibility = if (abs(pct - 100) <= 2 && !canvas.isInfinite) View.GONE else View.VISIBLE
+        zoomPill.visibility = if (canvas.isInfinite) {
+            if (activePane.id in sessionSplitDraftIds) View.VISIBLE else View.GONE
+        } else if (abs(pct - 100) <= 2) View.GONE else View.VISIBLE
     }
 
-    private fun updateTabVisibility() {
-        val tabs = if (!fullscreen && openTabIds.size > 1) View.VISIBLE else View.GONE
-        tabBarWrap.visibility = tabs
-        tabDivider.visibility = tabs
-    }
-
-    private fun rebuildTabBar() {
-        openTabIds.removeAll { Repo.getActive(it) == null }
-        if (::leftPane.isInitialized && leftPane.id !in openTabIds) openTabIds.add(0, leftPane.id)
-        updateTabVisibility()
-        tabRow.removeAllViews()
-        for (id in openTabIds) {
-            val entry = Repo.getActive(id) ?: continue
-            val isCurrent = ::leftPane.isInitialized && leftPane.id == id
-            val chip = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                setPadding(UiKit.dp(this@EditorActivity, 12f), UiKit.dp(this@EditorActivity, 4f), UiKit.dp(this@EditorActivity, 6f), UiKit.dp(this@EditorActivity, 4f))
-                background = UiKit.rippleRound(this@EditorActivity, if (isCurrent) UiKit.color(this@EditorActivity, R.color.tool_sel) else Color.TRANSPARENT, 18f)
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = UiKit.dp(this@EditorActivity, 4f) }
-                setOnClickListener { switchTab(id) }
-            }
-            chip.addView(TextView(this).apply {
-                text = entry.name; maxWidth = UiKit.dp(this@EditorActivity, 160f); isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(if (isCurrent) UiKit.color(this@EditorActivity, R.color.brand) else UiKit.color(this@EditorActivity, R.color.icon_dim))
-                paint.isFakeBoldText = isCurrent
-            })
-            if (openTabIds.size > 1) {
-                chip.addView(TextView(this).apply {
-                    text = "×"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim))
-                    setPadding(UiKit.dp(this@EditorActivity, 6f), 0, UiKit.dp(this@EditorActivity, 2f), 0)
-                    setOnClickListener { closeTab(id) }
-                })
-            }
-            tabRow.addView(chip)
-            if (isCurrent) chip.post {
-                if (chip.isAttachedToWindow) chip.requestRectangleOnScreen(android.graphics.Rect(0, 0, chip.width, chip.height), true)
-            }
-        }
-    }
-
-    private fun closeTab(id: String) {
-        val idx = openTabIds.indexOf(id)
-        if (idx < 0 || openTabIds.size <= 1) return
-        if (leftPane.id == id) {
-            persistCurrentSplitMemory()
-            val candidateIds = openTabIds.filter { it != id }
-            val startAt = idx.coerceAtMost(candidateIds.lastIndex)
-            val ordered = candidateIds.drop(startAt) + candidateIds.take(startAt)
-            var switchedId: String? = null
-            for (cand in ordered) {
-                if (loadLeftNotebook(cand)) {
-                    switchedId = cand
-                    break
-                }
-            }
-            if (switchedId == null) {
-                toast("其他标签页无法打开")
-                rebuildTabBar()
-                return
-            }
-            openTabIds.remove(id)
-            if (rightPane?.id == switchedId || splitKind == SplitKind.SAME_DOC_REF) {
-                closeSplitPane(clearMemory = false)
-            }
-            if (splitKind == SplitKind.NONE) tryRestoreSplitMemory(switchedId)
-        } else {
-            openTabIds.removeAt(idx)
-        }
-        rebuildTabBar()
-    }
-
-    private fun showOpenTabPicker() {
-        val books = Repo.all().filter { it.type == EntryType.NOTEBOOK }.sortedByDescending { it.modified }
+    private fun showNotebookPicker() {
+        val books = Repo.shelfEntries().filter { it.type == EntryType.NOTEBOOK }.sortedByDescending { it.modified }
         val picker = DocumentPicker(this)
         picker.action("新建空白笔记本", R.drawable.ic_book) {
-            showQuickCreateNotebookDialog("新笔记", false, null) { switchTab(it.id) }
+            showQuickCreateNotebookDialog("新笔记", false, null) { switchNotebook(it.id) }
         }
         picker.action("新建无限画布", R.drawable.ic_focus) {
-            showQuickCreateNotebookDialog("无限画布", true, null) { switchTab(it.id) }
+            showQuickCreateNotebookDialog("无限画布", true, null) { switchNotebook(it.id) }
         }
-        picker.show("打开或新建标签页", books, openTabIds) { switchTab(it.id) }
+        picker.show("打开或新建笔记", books, currentPanes().map { it.id }) { switchNotebook(it.id) }
     }
 
-    private fun switchTab(id: String) {
+    private fun switchNotebook(id: String) {
         if (id == leftPane.id) {
             setActivePane(leftPane)
+            return
+        }
+        if (splitKind != SplitKind.NONE && previousMain?.id == id) {
+            switchMainFromCompanion(id)
             return
         }
         persistCurrentSplitMemory()
@@ -1524,10 +1417,8 @@ class EditorActivity : AppearanceActivity() {
             toast("无法打开该笔记本")
             return
         }
-        if (id !in openTabIds) openTabIds.add(id)
         if (rightPane?.id == id || splitKind == SplitKind.SAME_DOC_REF) closeSplitPane(clearMemory = false)
         if (splitKind == SplitKind.NONE) tryRestoreSplitMemory(id) else persistCurrentSplitMemory()
-        rebuildTabBar()
     }
 
     private fun showQuickCreateNotebookDialog(
@@ -1536,11 +1427,7 @@ class EditorActivity : AppearanceActivity() {
         parentId: String?,
         onCreated: (LibEntry) -> Unit,
     ) {
-        val tpls = if (isInfinite) listOf(Template.BLANK, Template.LINED, Template.GRID, Template.DOTTED) else Template.entries
-        val savedOrd = if (isInfinite) Prefs.getInt("defaultInfTemplate", Template.DOTTED.ordinal) else Prefs.defaultTemplate
-        var chosenTpl = tpls.firstOrNull { it.ordinal == savedOrd } ?: if (isInfinite) Template.DOTTED else Template.LINED
-        var chosenBg = Prefs.getInt("defaultPaperBg", Page.PAPER_WHITE)
-        if (UiKit.PAPER_COLORS.none { it.first == chosenBg }) chosenBg = Page.PAPER_WHITE
+        val paper = PaperSelector(this, isInfinite)
         var sizeIdx = 0
 
         val box = LinearLayout(this).apply {
@@ -1564,58 +1451,7 @@ class EditorActivity : AppearanceActivity() {
         }
 
         box.addView(section(if (isInfinite) "画布底纹" else "纸张模板"))
-        val tplBtns = ArrayList<TextView>()
-        fun styleTpls() {
-            tpls.forEachIndexed { i, t ->
-                val sel = t == chosenTpl
-                tplBtns[i].background = UiKit.rippleRound(this, if (sel) UiKit.color(this, R.color.tool_sel) else Color.TRANSPARENT, 8f, if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.bar_line), if (sel) 1.5f else 1f)
-                tplBtns[i].setTextColor(if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.icon))
-            }
-        }
-        val cols = if (tpls.size == 4) 2 else 3
-        var row: LinearLayout? = null
-        tpls.forEachIndexed { idx, t ->
-            if (idx % cols == 0) {
-                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, UiKit.dp(this@EditorActivity, 4f), 0, 0) }
-                box.addView(row)
-            }
-            val b = TextView(this).apply {
-                text = t.label
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 9f), UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 9f))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = if (idx % cols < cols - 1) UiKit.dp(this@EditorActivity, 6f) else 0
-                }
-                setOnClickListener { chosenTpl = t; styleTpls() }
-            }
-            tplBtns.add(b)
-            row!!.addView(b)
-        }
-        styleTpls()
-
-        box.addView(section("纸张底色"))
-        val bgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val bgDots = ArrayList<ColorDotView>()
-        UiKit.PAPER_COLORS.forEach { (col, lbl) ->
-            val wrap = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val d = ColorDotView(this, 34f).apply {
-                dotColor = col
-                isPicked = col == chosenBg
-                setOnClickListener {
-                    chosenBg = col
-                    bgDots.forEach { bd -> bd.isPicked = bd.dotColor == chosenBg }
-                }
-            }
-            bgDots.add(d); wrap.addView(d)
-            wrap.addView(TextView(this).apply { text = lbl; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim)) })
-            bgRow.addView(wrap)
-        }
-        box.addView(bgRow)
+        box.addView(paper.view)
 
         val sizes = listOf(
             "A4 竖版" to (Page.A4_W to Page.A4_H),
@@ -1649,74 +1485,271 @@ class EditorActivity : AppearanceActivity() {
 
         val scroll = ScrollView(this).apply { addView(box) }
         AlertDialog.Builder(this)
-            .setTitle(if (isInfinite) "新建无限画布" else "新建对照笔记")
+            .setTitle(if (isInfinite) "新建无限画布" else "新建笔记")
             .setView(scroll)
             .setPositiveButton("创建并打开") { _, _ ->
                 val title = nameEt.text.toString().trim().ifEmpty { defaultTitle }
-                if (isInfinite) Prefs.putInt("defaultInfTemplate", chosenTpl.ordinal) else Prefs.defaultTemplate = chosenTpl.ordinal
-                Prefs.putInt("defaultPaperBg", chosenBg)
+                val selected = paper.choice
+                selected.remember(isInfinite)
                 val (w, h) = if (isInfinite) (800f to 600f) else sizes[sizeIdx].second
                 val cover = if (isInfinite) Repo.COVER_COLORS[4] else Repo.COVER_COLORS[1]
-                val entry = Repo.createNotebook(title, parentId, cover, chosenTpl, chosenBg, w, h, isInfinite = isInfinite)
+                val entry = Repo.createNotebook(title, parentId, cover, selected.template, selected.background,
+                    w, h, isInfinite, selected.style)
                 onCreated(entry)
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    // ========================================================================= Upgraded Split-Screen Dual Pane
 
-    private fun showSplitPicker() {
-        val docs = Repo.all().filter { it.type != EntryType.FOLDER && it.id != leftPane.id }
-            .sortedByDescending { it.modified }
-        fun draft(name: String, infinite: Boolean) {
-            showQuickCreateNotebookDialog("${leftPane.notebook.title}-$name", infinite, Repo.get(leftPane.id)?.parentId) {
-                sessionSplitDraftIds.add(it.id)
-                openRightNotebook(it.id)
+    private fun switchMainFromCompanion(id: String, compareHere: Boolean = false) {
+        if (id == leftPane.id) return
+        if (pendingExcerpts.any { it.pane === leftPane || it.pane.id == id }) {
+            toast("摘录正在生成，完成后即可切换主屏")
+            return
+        }
+        val anchor = companionId
+        val oldKind = if (splitKind.comparison) splitKind else SplitKind.NOTEBOOK
+        val old = PreviousDocument(leftPane.id, oldKind, leftPane.canvas.viewPosition())
+        val restore = previousMain?.takeIf { it.id == id }
+        val companion = rightPane
+        val wasReference = splitKind == SplitKind.SAME_DOC_REF
+        val same = id == companion?.id
+        val position = companion?.canvas?.viewPosition()
+        val editSecondary = same && (compareHere || restore?.kind == SplitKind.SAME_DOC_MAIN_REF)
+        persistCurrentSplitMemory()
+        if (!loadLeftNotebook(id,keepCompanion=true,asReference=editSecondary)) {
+            toast("无法切换主屏文档")
+            return
+        }
+        if (editSecondary) {
+            showSplitUi()
+            toast("副屏可编辑，主屏显示只读原文")
+        } else if (same || wasReference) {
+            val opened = if (same) openRightSameDocReference(restoring=true)
+                else openRightNotebook(old.id,restoring=true)
+            if (opened) rightPane?.canvas?.restorePosition(position)
+            else {
+                closeSplitPane(clearMemory=false)
+                toast("对照文档未能重新打开，已保留主屏")
             }
         }
-        val picker = DocumentPicker(this)
-        picker.action("同文档对照阅读", R.drawable.ic_split) { openRightSameDocReference() }
-        picker.action("新建空白对照笔记", R.drawable.ic_book) { draft("笔记", false) }
-        picker.action("新建无限画布草稿", R.drawable.ic_focus) { draft("草稿", true) }
-        picker.show("选择分屏文档", docs, listOf(rightDocId)) { picked ->
-            when (picked.type) {
-                EntryType.MARKDOWN -> openRightMarkdown(picked.id)
-                EntryType.XMIND -> openRightXMind(picked.id)
-                EntryType.NOTEBOOK -> openRightNotebook(picked.id)
-                EntryType.FOLDER -> Unit
+        if (splitKind != SplitKind.NONE && companionId == anchor) {
+            previousMains[anchor] = old
+            Prefs.recordSplit(anchor, id)
+        }
+        leftPane.canvas.restorePosition(restore?.position)
+        persistCurrentSplitMemory()
+    }
+
+    private fun switchSecondary(id: String, kind: SplitKind) {
+        if (pendingExcerpts.any { it.pane === rightPane || splitKind.comparison }) {
+            toast("摘录正在生成，完成后即可切换副屏")
+            return
+        }
+        val old = PreviousDocument(companionId, splitKind, rightPane?.canvas?.viewPosition())
+        val restore = previousSecondary?.takeIf { it.id == id && it.kind == kind }
+        when (kind) {
+            SplitKind.NOTEBOOK -> openRightNotebook(id)
+            SplitKind.MARKDOWN -> openRightMarkdown(id)
+            SplitKind.XMIND -> openRightXMind(id)
+            SplitKind.SAME_DOC_REF, SplitKind.SAME_DOC_MAIN_REF ->
+                openRightSameDocReference(editSecondary = kind == SplitKind.SAME_DOC_MAIN_REF)
+            SplitKind.NONE -> return
+        }
+        if (splitKind == SplitKind.NONE || (splitKind == old.kind && companionId == old.id)) return
+        if (old.kind != SplitKind.NONE) previousSecondaries[leftPane.id] = old
+        rightPane?.canvas?.restorePosition(restore?.position)
+    }
+
+    private fun showSplitPicker(switchMain: Boolean = false) {
+        val anchorId = if (switchMain) companionId else leftPane.id
+        val docs = Repo.shelfEntries().filter {
+            if (switchMain) it.type == EntryType.NOTEBOOK && it.id != leftPane.id && it.id != anchorId
+            else it.type != EntryType.FOLDER && it.id != leftPane.id
+        }
+            .sortedByDescending { it.modified }
+        fun choose(picked: LibEntry) {
+            if (switchMain) {
+                switchMainFromCompanion(picked.id)
+                return
+            }
+            val kind = when (picked.type) {
+                EntryType.MARKDOWN -> SplitKind.MARKDOWN
+                EntryType.XMIND -> SplitKind.XMIND
+                EntryType.NOTEBOOK -> SplitKind.NOTEBOOK
+                EntryType.FOLDER -> return
+            }
+            switchSecondary(picked.id,kind)
+        }
+        fun draft(name: String, infinite: Boolean) {
+            val anchor = Repo.get(anchorId)
+            showQuickCreateNotebookDialog("${anchor?.name ?: leftPane.notebook.title}-$name", infinite, anchor?.parentId) {
+                sessionSplitDraftIds.add(it.id)
+                choose(it)
+            }
+        }
+        val picker = DocumentPicker(this,anchorId)
+        if (!switchMain || rightPane != null) {
+            picker.action("同文对照", R.drawable.ic_split) {
+                when {
+                    splitKind.comparison -> selectComparisonEditor(secondary = switchMain)
+                    switchMain -> switchMainFromCompanion(anchorId, compareHere = true)
+                    else -> switchSecondary(leftPane.id,SplitKind.SAME_DOC_REF)
+                }
+            }
+        }
+        picker.action("新建笔记", R.drawable.ic_book) { draft("笔记", false) }
+        picker.action("无限草稿", R.drawable.ic_focus) { draft("草稿", true) }
+        val title = if (switchMain) "选择主屏文档" else if (splitKind == SplitKind.NONE) "选择分屏文档" else "选择副屏文档"
+        picker.show(title,docs,listOf(if (switchMain) leftPane.id else rightDocId),::choose)
+    }
+
+    private fun ActionPanel.scratchCommand() {
+        if (splitKind != SplitKind.NONE) return
+        val open = scratchState != ScratchState.CLOSED
+        item(if (open) "关闭草稿纸" else "草稿纸", R.drawable.ic_scratch,
+            if (open) "保存草稿并移除侧边入口" else "随当前文档单独保存在本机") { toggleScratch() }
+    }
+
+    private fun setScratchState(state: ScratchState) {
+        scratchState = state
+        topBar.updateScratch(state != ScratchState.CLOSED)
+        if (state == ScratchState.DOCKED) scratchHandle.showAtEdge()
+        else scratchHandle.visibility = View.GONE
+    }
+
+    private fun toggleScratch() {
+        if (scratchState == ScratchState.CLOSED) openScratch() else closeScratch()
+    }
+
+    private fun closeScratch() {
+        val pad = scratchPad
+        if (pad != null) {
+            if (!pad.save()) {
+                toast("草稿保存失败，请重试后关闭")
+                return
+            }
+            stageOverlayHost.removeView(pad)
+            if (!pad.cv.undo.hasSharedMoves) scratchPads.remove(pad.owner)
+        }
+        setScratchState(ScratchState.CLOSED)
+    }
+
+    private fun openScratch() {
+        if (cropMode) setCropMode(false)
+        activePane.canvas.clearSelection()
+        showScratch()
+    }
+
+    private fun showScratch() {
+        val id = leftPane.id
+        val pad = scratchPad ?: try {
+            ScratchPad(this, id, scratchGestures()).also { sheet ->
+                scratchPads[id] = sheet
+                sheet.onDocked = { if (scratchPad === sheet) setScratchState(ScratchState.DOCKED) }
+                sheet.onMove = { other ->
+                    val target = if (other || leftPane.isReadOnlyRef) rightPane else leftPane
+                    if (target != null) transferScratch(sheet, target, true)
+                }
+                sheet.onSaveNote = { sheet.saveAsNote(this, leftPane.notebook.title) }
+            }
+        } catch (_: Exception) {
+            setScratchState(ScratchState.CLOSED)
+            toast("无法打开本机草稿，原文件已保留")
+            return
+        }
+        if (pad.parent == null) stageOverlayHost.addView(pad)
+        setScratchState(ScratchState.EXPANDED)
+        updateScratchTargets(pad)
+        val host = scratchHost
+        host.doOnLayout {
+            if (scratchState == ScratchState.EXPANDED && scratchPad === pad && pad.parent != null) {
+                pad.expand(host, scratchHandle.onLeft)
             }
         }
     }
 
-    private fun toggleScratch() {
-        if (scratchPad?.visibility == View.VISIBLE) {
-            scratchPad?.collapse()
-            return
+    private fun updateScratchTargets(sheet: ScratchPad) {
+        sheet.setOwnerTitle(leftPane.notebook.title.takeIf { splitKind != SplitKind.NONE },
+            !leftPane.isReadOnlyRef && rightPane?.isReadOnlyRef == false)
+    }
+
+    private fun transferScratch(sheet: ScratchPad, target: DocPane, move: Boolean,
+                                at: PointF? = null, grip: PointF? = null): Boolean {
+        val source = sheet.cv
+        val selected = source.selection ?: return false
+        if (scratchPad !== sheet || !sheet.isShown || source.inputInProgress || target.isReadOnlyRef ||
+            target.id in deletedDraftIds || !target.canvas.isShown || target !in currentPanes()) return false
+        if (!sheet.save()) return false
+        fun activate() {
+            sheet.finishTransfer()
+            if (target !== activePane) setActivePane(target)
         }
-        if (cropMode) setCropMode(false)
-        activePane.canvas.clearSelection()
-        val pad = scratchPad ?: try {
-            ScratchPad(this, leftPane.id).also {
-                scratchPad = it
-                stageOverlayHost.addView(it)
+        val sent = if (move) {
+            source.moveSelectionTo(target.canvas, selected, at, grip, upright = true, saveTarget = {
+                target.dirty = true
+                savePaneSyncAndCover(target, refreshCover = false)
+            }, activate = ::activate)
+        } else {
+            target.canvas.insertTransferredItems(selected.items, source.dir, at, grip, upright = true, onPrepared = ::activate)
+        }
+        if (!sent) toast("未能转入，请检查目标图层是否可编辑。草稿已保留")
+        return sent
+    }
+
+    private fun scratchGestures() = object : InkCanvasView.Listener {
+        override fun onCanvasTouched() = dropPreview.clear()
+        override fun onDragEnd() = dropPreview.endDrag()
+        override fun onSelectionDrag(s: InkCanvasView.Selection, x: Float, y: Float, grip: PointF, drop: Boolean): Boolean {
+            val sheet = scratchPad ?: return false
+            val from = sheet.cv
+            if (from.selection !== s) return false
+            val outside = x < 0f || y < 0f || x >= from.width || y >= from.height
+            val target = if (outside) {
+                val p = from.pointIn(stageOverlayHost, x, y)
+                if (sheet.boundsIn(stageOverlayHost).contains(p.x, p.y)) null
+                else currentPanes().firstOrNull {
+                    !it.isReadOnlyRef && it.canvas.isShown && it.canvas.boundsIn(stageOverlayHost).contains(p.x, p.y)
+                }
+            } else null
+            return dropPreview.track(from, target?.canvas, s, x, y, grip, false, false, drop, floating = true) { at ->
+                if (target == null || at == null) {
+                    toast("请拖到草稿纸外可编辑的纸面")
+                    false
+                } else transferScratch(sheet, target, false, at, grip)
             }
-        } catch (_: Exception) {
-            toast("无法打开本机草稿，原文件已保留")
-            return
         }
-        pad.visibility = View.VISIBLE
-        pad.bringToFront()
-        pad.fit(leftHost)
     }
 
     private fun showSplitActiveMenu(anchor: View, secondary: Boolean = false) {
         activePopup?.dismiss()
         activePopup = anchor.panel {
-            item(if (scratchPad?.visibility == View.VISIBLE) "收起草稿纸" else "草稿纸", R.drawable.ic_pencil,
-                "拖动标题移动，按主笔记保存在本机") { toggleScratch() }
+            if (splitKind.comparison) {
+                section("同文对照")
+                val editOnRight = !leftPane.isReadOnlyRef
+                item("切换编辑侧", R.drawable.ic_pen, if (editOnRight) "改在副屏书写" else "改在主屏书写") {
+                    selectComparisonEditor(secondary=editOnRight, refresh=false)
+                }
+                item("刷新原文", R.drawable.ic_sync, "只读侧显示已保存的最新内容") {
+                    selectComparisonEditor(secondary=leftPane.isReadOnlyRef)
+                }
+            }
             section("分屏布局")
-            item("切换对屏文档", R.drawable.ic_book) { showSplitPicker() }
+            item("切换对屏文档", R.drawable.ic_book, if (secondary) "更换主屏，保留副屏" else "更换副屏，保留主屏") {
+                showSplitPicker(switchMain=secondary)
+            }
+            val previous = if (secondary) previousMain else previousSecondary
+            val currentId = if (secondary) leftPane.id else companionId
+            if (previous != null && previous.id != currentId &&
+                (secondary || !previous.kind.comparison || previous.id == leftPane.id)) {
+                Repo.getActive(previous.id)?.let { entry ->
+                    item(if (secondary) "换回主屏文档" else "换回副屏文档",R.drawable.ic_book,entry.name) {
+                        if (secondary) switchMainFromCompanion(previous.id)
+                        else switchSecondary(previous.id,previous.kind)
+                    }
+                }
+            }
             item(if (splitVertical) "切换为左右分屏" else "切换为上下分屏", R.drawable.ic_split) {
                 toggleSplitOrientation()
             }
@@ -1727,7 +1760,7 @@ class EditorActivity : AppearanceActivity() {
                 persistCurrentSplitMemory()
             }
             val rp = rightPane
-            if (secondary && splitKind == SplitKind.NOTEBOOK && rp != null) {
+            if (secondary && rp != null && !rp.isReadOnlyRef) {
                 section("副屏页面")
                 item("纸张模板与颜色", R.drawable.ic_palette) { showPageStyleDialog(rp) }
                 if (!rp.canvas.isInfinite) {
@@ -1766,10 +1799,11 @@ class EditorActivity : AppearanceActivity() {
         if (!restoring && splitKind == SplitKind.NONE) splitRatio = 0.5f
         if (!closeRightResourcesOnly()) return false
         val rightTools = leftPane.toolState.copy()
-        val rightIsDoc = Repo.notebookOrigin(id).let { it == "PDF" || it == "DOCX" || it == "PPTX" }
+        val rightIsDoc = Repo.notebookOrigin(id).let { it == "PDF" || it == "DOC" || it == "DOCX" || it == "PPTX" }
         val leftIsDoc = leftPane.notebook.pdfFile != null
-        // Smart default for independent dual-pane tools: PDF/PPT side gets Highlighter, Note side gets Pen!
-        if (Prefs.splitIndependentTools && rightIsDoc != leftIsDoc) {
+        val splitDefaults = Prefs.splitIndependentTools && rightIsDoc != leftIsDoc &&
+            Tool.HIGHLIGHTER in fixedTools && Tool.PEN in fixedTools
+        if (splitDefaults) {
             if (rightIsDoc) {
                 rightTools.tool = Tool.HIGHLIGHTER
             } else if (leftPane.toolState.tool == Tool.PEN) {
@@ -1783,26 +1817,19 @@ class EditorActivity : AppearanceActivity() {
         rightPane = pane
         rightDocId = id
         splitKind = SplitKind.NOTEBOOK
-        rightHeaderTitle.text = pane.notebook.title
-        val inf = pane.notebook.isInfiniteCanvas
-        rightEditDivider.visibility = if (inf) View.GONE else View.VISIBLE
-        rightEditBox.visibility = View.VISIBLE
-        rightAddPageBtn.visibility = if (inf) View.GONE else View.VISIBLE
-        updateRightUndoButtons(pane.canvas.undo.canUndo, pane.canvas.undo.canRedo)
-        updateRightPagerUi(pane, pane.canvas.currentPageIndex(), pane.notebook.pages.size)
         showSplitUi()
         setActivePane(pane)
         if (!restoring) {
+            Prefs.recordSplit(leftPane.id,id)
             persistCurrentSplitMemory()
-            if (Prefs.splitIndependentTools && rightIsDoc != leftIsDoc) {
+            if (splitDefaults) {
                 toast("双屏独立笔具已就绪：文档侧荧光笔 · 笔记侧钢笔，各自独立记忆")
             }
         }
         return true
     }
 
-    private fun openRightSameDocReference(restoring: Boolean = false): Boolean {
-        // Save latest strokes from leftPane only when needed so reference pane sees up-to-date content
+    private fun openRightSameDocReference(restoring: Boolean = false, editSecondary: Boolean = false): Boolean {
         if ((!restoring || leftPane.dirty || leftPane.pendingSaveSeq != null) && !savePaneSyncAndCover(leftPane)) return false
         val nb = Repo.loadNotebook(leftPane.id)
         if (nb == null) {
@@ -1816,20 +1843,19 @@ class EditorActivity : AppearanceActivity() {
         rightPane = pane
         rightDocId = ""
         splitKind = SplitKind.SAME_DOC_REF
-        rightHeaderTitle.text = "${leftPane.notebook.title}（对照只读）"
-        rightEditDivider.visibility = View.GONE
-        rightEditBox.visibility = View.GONE
-        updateRightPagerUi(pane, pane.canvas.currentPageIndex(), pane.notebook.pages.size)
+        if (editSecondary) exchangeComparisonCanvases()
         showSplitUi()
         setActivePane(leftPane)
         if (!restoring) {
             persistCurrentSplitMemory()
-            toast("已打开同文档对照视图，可独立翻到答案/目录页参考")
+            toast(if (editSecondary) "副屏可编辑，主屏显示只读原文" else "主屏可编辑，副屏显示只读原文")
         }
         return true
     }
 
     private fun openRightMarkdown(id: String, restoring: Boolean = false) {
+        if (!restoring && splitKind==SplitKind.MARKDOWN && rightDocId==id) return
+        val owner=leftPane.id
         if (!restoring && splitKind == SplitKind.NONE) splitRatio = 0.5f
         setCropMode(false)
         if (!closeRightResourcesOnly()) return
@@ -1873,22 +1899,25 @@ class EditorActivity : AppearanceActivity() {
             text = "正在加载…"
         }
         scroll.addView(tv)
-        rightBody.addView(scroll)
+        readerViewport = DocumentViewport(scroll, id).also { rightBody.addView(it) }
         showSplitUi()
         setActivePane(leftPane)
         if (!restoring) persistCurrentSplitMemory()
 
         App.bg {
-            val text = try { Repo.mdFile(id).takeIf { it.exists() }?.readText(Charsets.UTF_8) ?: "" } catch (_: Exception) { "" }
-            val spanned = markwon.toMarkdown(text.ifBlank { "*（空白 Markdown 文档）*" })
+            val text = runCatching { Repo.mdFile(id).readText(Charsets.UTF_8) }.getOrNull()
+            val spanned = markwon.toMarkdown(text?.ifBlank { "*（空白 Markdown 文档）*" } ?: "*（无法读取 Markdown 文档）*")
             App.ui {
                 if (isFinishing || isDestroyed || loadGen != rightLoadGen) return@ui
                 markwon.setParsedMarkdown(tv, spanned)
+                if (!restoring && text!=null) Prefs.recordSplit(owner,id)
             }
         }
     }
 
     private fun openRightXMind(id: String, restoring: Boolean = false) {
+        if (!restoring && splitKind==SplitKind.XMIND && rightDocId==id) return
+        val owner=leftPane.id
         if (!restoring && splitKind == SplitKind.NONE) splitRatio = 0.5f
         setCropMode(false)
         if (!closeRightResourcesOnly()) return
@@ -1934,7 +1963,7 @@ class EditorActivity : AppearanceActivity() {
                     layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 }
                 val xv = XMindView(this).apply {
-                    balancedLayout = false // Logic tree reads super cleanly in split pane!
+                    balancedLayout = false
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                     onNodeNoteTap = { node ->
                         AlertDialog.Builder(this@EditorActivity).setTitle(node.title).setMessage(node.note).setPositiveButton("关闭", null).show()
@@ -1952,9 +1981,10 @@ class EditorActivity : AppearanceActivity() {
                     }
                     sBar.addView(sRow); wrap.addView(sBar)
                 }
-                wrap.addView(xv)
+                readerViewport = DocumentViewport(xv, id).also { wrap.addView(it) }
                 xv.setSheet(sheets[map.activeIndex])
                 rightBody.addView(wrap)
+                if (!restoring) Prefs.recordSplit(owner,id)
             }
         }
     }
@@ -1981,6 +2011,10 @@ class EditorActivity : AppearanceActivity() {
     }
 
     private fun requestExitEditor(discardPending: Boolean = false) {
+        if (scratchPads.values.any { !it.save() }) {
+            toast("草稿保存失败，请重试后退出")
+            return
+        }
         if (!discardPending && pendingExcerpts.isNotEmpty()) {
             AlertDialog.Builder(this).setTitle("摘录正在生成")
                 .setMessage("现在退出会丢失尚未插入的摘录。")
@@ -2055,7 +2089,6 @@ class EditorActivity : AppearanceActivity() {
         }
 
         for (id in delSet) {
-            openTabIds.remove(id)
             Prefs.clearSplitMemory(id)
             Prefs.clearSplitMemoryByRightId(id)
             Repo.delete(id)
@@ -2069,6 +2102,8 @@ class EditorActivity : AppearanceActivity() {
             }
             toast(msg)
         }
+        if (::leftPane.isInitialized && leftPane.id !in delSet && WrongBooks.source(leftPane.notebook)!=null)
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_RETURN_TO_WRONG_BOOKS,true))
         finish()
     }
 
@@ -2078,14 +2113,15 @@ class EditorActivity : AppearanceActivity() {
         val kind = try { SplitKind.valueOf(mem.kind) } catch (_: Exception) { Prefs.clearSplitMemory(leftId); return }
         if (kind == SplitKind.NONE) return
         val valid = when (kind) {
-            SplitKind.SAME_DOC_REF -> true
+            SplitKind.SAME_DOC_REF, SplitKind.SAME_DOC_MAIN_REF -> true
             SplitKind.NOTEBOOK -> mem.rightId.isNotEmpty() && mem.rightId != leftId && Repo.getActive(mem.rightId)?.type == EntryType.NOTEBOOK
             SplitKind.MARKDOWN -> mem.rightId.isNotEmpty() && Repo.getActive(mem.rightId)?.type == EntryType.MARKDOWN
             SplitKind.XMIND -> mem.rightId.isNotEmpty() && Repo.getActive(mem.rightId)?.type == EntryType.XMIND
             SplitKind.NONE -> false
         }
         if (!valid) { Prefs.clearSplitMemory(leftId); return }
-        val reference = if (kind == SplitKind.SAME_DOC_REF) "同一文件的对照页" else "「${Repo.getActive(mem.rightId)?.name ?: "副屏文件"}」"
+        val reference = if (kind == SplitKind.SAME_DOC_MAIN_REF) "可编辑的同文对照，主屏为只读原文"
+            else if (kind == SplitKind.SAME_DOC_REF) "同一文件的对照页" else "「${Repo.getActive(mem.rightId)?.name ?: "副屏文件"}」"
         AlertDialog.Builder(this)
             .setTitle("恢复上次分屏？")
             .setMessage("上次的副屏是$reference。是否继续分屏阅读？")
@@ -2108,8 +2144,8 @@ class EditorActivity : AppearanceActivity() {
                     Prefs.clearSplitMemory(leftId)
                 }
             }
-            SplitKind.SAME_DOC_REF -> {
-                if (openRightSameDocReference(restoring = true)) {
+            SplitKind.SAME_DOC_REF, SplitKind.SAME_DOC_MAIN_REF -> {
+                if (openRightSameDocReference(restoring = true, editSecondary = kind == SplitKind.SAME_DOC_MAIN_REF)) {
                     toast("已恢复上次同文档对照分屏")
                 } else {
                     Prefs.clearSplitMemory(leftId)
@@ -2127,10 +2163,74 @@ class EditorActivity : AppearanceActivity() {
         }
     }
 
+    private fun exchangeComparisonCanvases() {
+        val secondary = checkNotNull(rightPane)
+        val main = leftPane
+        check(main.id == secondary.id && main.isReadOnlyRef != secondary.isReadOnlyRef)
+        leftCanvasBox.removeAllViews()
+        rightBody.removeAllViews()
+        leftPane = secondary
+        rightPane = main
+        leftCanvasBox.addView(secondary.viewport)
+        leftCanvasBox.addView(secondary.reading)
+        rightBody.addView(main.viewport)
+        rightBody.addView(main.reading)
+        splitKind = if (secondary.isReadOnlyRef) SplitKind.SAME_DOC_MAIN_REF else SplitKind.SAME_DOC_REF
+    }
+
+    private fun selectComparisonEditor(secondary: Boolean, refresh: Boolean = true) {
+        if (!splitKind.comparison) return
+        if (pendingExcerpts.isNotEmpty() || currentPanes().any { it.canvas.inputInProgress }) {
+            toast("请先完成当前操作")
+            return
+        }
+        val other = rightPane ?: return
+        val reference = if (leftPane.isReadOnlyRef) leftPane else other
+        val editor = if (leftPane.isReadOnlyRef) other else leftPane
+        if (!savePaneSyncAndCover(editor)) return
+        if (cropMode) setCropMode(false)
+        editor.canvas.clearSelection()
+        val mainPosition = leftPane.canvas.viewPosition()
+        val secondaryPosition = rightPane?.canvas?.viewPosition()
+        val switching = secondary != leftPane.isReadOnlyRef
+        if (refresh) {
+            val fresh = Repo.loadNotebook(editor.id) ?: return toast("无法刷新原文，已保留当前对照")
+            reference.canvas.replaceSavedContent(fresh)
+            reference.loadedGeneration = Repo.bookGeneration(editor.id)
+        }
+        val keepSides = switching && mainPosition != null && secondaryPosition != null &&
+            other.notebook.pages.any { it.id == mainPosition.pageId } &&
+            leftPane.notebook.pages.any { it.id == secondaryPosition.pageId }
+        if (switching) {
+            exchangeComparisonCanvases()
+            if (keepSides) editor.reading.exchangeOrigins(reference.reading)
+            leftPane.canvas.restorePosition(if (keepSides) mainPosition else secondaryPosition)
+            rightPane?.canvas?.restorePosition(if (keepSides) secondaryPosition else mainPosition)
+        }
+        showSplitUi()
+        setActivePane(editor)
+        persistCurrentSplitMemory()
+        val message = if (secondary) "副屏可编辑，主屏显示只读原文" else "主屏可编辑，副屏显示只读原文"
+        toast(when {
+            !switching -> "已刷新只读原文"
+            keepSides -> message
+            else -> "$message。两侧页面不同，已随文档保留阅读位置"
+        })
+    }
+
     private fun showSplitUi() {
-        rightHeaderTitle.setOnClickListener(if (splitKind == SplitKind.NOTEBOOK)
+        val editable = rightPane?.isReadOnlyRef == false
+        rightPane?.let { pane ->
+            updateRightTitle(pane)
+            rightEditDivider.visibility = if (editable && !pane.canvas.isInfinite) View.VISIBLE else View.GONE
+            rightEditBox.visibility = if (editable) View.VISIBLE else View.GONE
+            rightAddPageBtn.visibility = if (pane.canvas.isInfinite) View.GONE else View.VISIBLE
+            updateRightUndoButtons(pane.canvas.undo.canUndo, pane.canvas.undo.canRedo)
+            updateRightPagerUi(pane, pane.canvas.currentPageIndex(), pane.notebook.pages.size)
+        }
+        rightHeaderTitle.setOnClickListener(if (editable)
             View.OnClickListener { rightPane?.let { promptRename(it) } } else null)
-        rightHeaderTitle.isClickable = splitKind == SplitKind.NOTEBOOK
+        rightHeaderTitle.isClickable = editable
         splitHandle.visibility = View.VISIBLE
         rightHost.visibility = View.VISIBLE
         applySplitLayout()
@@ -2166,20 +2266,26 @@ class EditorActivity : AppearanceActivity() {
 
     private fun closeRightResourcesOnly(): Boolean {
         dropPreview.clear()
+        if (leftPane.isReadOnlyRef) {
+            val editor = rightPane ?: return false
+            if (!savePaneSyncAndCover(editor)) return false
+            exchangeComparisonCanvases()
+            setActivePane(editor)
+        }
         rightPane?.let {
+            if (scratchPads[it.id]?.save() == false) return false
             it.saveSplitPage()
-            // Closing a pane ends shared history. Persist both sides first.
             if (it.canvas.undo.hasSharedMoves && !savePaneSyncAndCover(leftPane)) return false
             if (!savePaneSyncAndCover(it)) return false
             it.dispose()
         }
         if (cropMode) setCropMode(false)
         rightLoadGen++
+        readerViewport = null
         rightBody.removeAllViews()
         return true
     }
 
-    // ========================================================================= Flexcil-style Crop Capture
 
     private fun positionCropActions(bottom:Boolean) {
         val params=cropBanner.layoutParams as FrameLayout.LayoutParams
@@ -2190,14 +2296,27 @@ class EditorActivity : AppearanceActivity() {
         }
     }
 
+    private fun refreshCropStatus() {
+        val source = cropSource?.canvas
+        val multiple = source?.let { it.pageCount > 1 } ?: currentPanes().any { it.canvas.pageCount > 1 }
+        continuation.showStatus(source, cropHint, cropJoin,
+            if (multiple) "跨页自动拼接，拖到屏幕边缘可滚动" else "框选摘录区域，拖动边角调整",
+            hideIdle = resources.configuration.screenWidthDp < 520)
+    }
+
     private fun setCropMode(enable: Boolean) {
         if (enable) {
             positionCropActions(toolBarWrap.parent === stageOverlayHost && toolBarWrap.isShown && toolBarWrap.y < toolBarWrap.height*2)
             scratchPad?.collapse()
             activePane.canvas.clearSelection()
         }
+        continuation.clear()
         cropSource = null
         cropMode = enable
+        if (scratchHandle.visibility != View.GONE) {
+            scratchHandle.visibility = if (enable) View.INVISIBLE else View.VISIBLE
+        }
+        if (enable) refreshCropStatus()
         if (::leftPane.isInitialized) leftPane.canvas.cropCaptureMode = enable
         rightPane?.canvas?.cropCaptureMode = enable
         cropBanner.visibility = if (enable) View.VISIBLE else View.GONE
@@ -2209,23 +2328,25 @@ class EditorActivity : AppearanceActivity() {
         updateToolUi()
     }
 
-    private fun handleCropCaptured(sourcePane: DocPane, pageIndex: Int, pageRect: RectF) {
+    private fun handleCropCaptured(sourcePane: DocPane, regions: List<Pair<Int, RectF>>) {
         setCropMode(false)
-        val snapPage = sourcePane.canvas.snapshotPage(pageIndex, pageRect)
+        val captured = ExcerptRegions.capture(sourcePane.canvas, regions)
             ?: return toast("原页面已变更，请重新框选")
         val receiver = if (sourcePane.isReadOnlyRef) opposite(sourcePane) ?: return toast("请先打开可编辑的笔记") else sourcePane
-        val index = if (receiver === sourcePane) pageIndex else receiver.canvas.currentPageIndex()
+        val index = if (receiver === sourcePane) captured.firstPageIndex else receiver.canvas.currentPageIndex()
+        if (regions.size > 1 && receiver === sourcePane && receiver.canvas.currentPageIndex() != index)
+            receiver.canvas.scrollToPage(index)
         val destination = ImageDestination(receiver, index)
         pendingExcerpts.add(destination)
         val outFile = File(receiver.dir, "crop_${newId()}.png")
         val srcDir = sourcePane.dir
-        val srcPdfFile = sourcePane.notebook.pdfFile?.takeIf { snapPage.pdfIndex >= 0 }?.let { File(srcDir, it) }
+        val srcPdfFile = sourcePane.notebook.pdfFile?.takeIf { captured.requiresPdf }?.let { File(srcDir, it) }
         toast("正在高清裁剪摘录…")
         App.excerpts.execute {
             val result = runCatching {
                 val pdf = srcPdfFile?.let { PdfPages(it) }
                 try {
-                    checkNotNull(Exporter.renderCroppedRegionToFile(snapPage, pageRect, srcDir, pdf, outFile)) {
+                    checkNotNull(captured.renderToFile(srcDir, pdf, outFile)) {
                         "请扩大选框后重试"
                     }
                 } finally { pdf?.close() }
@@ -2233,7 +2354,7 @@ class EditorActivity : AppearanceActivity() {
             App.ui {
                 val dim = result.getOrNull()
                 if (isFinishing || isDestroyed || dim == null || sourcePane !in currentPanes() ||
-                    sourcePane.notebook.pages.none { it.id == snapPage.id }) {
+                    !captured.isCurrent(sourcePane.notebook)) {
                     pendingExcerpts.remove(destination)
                     outFile.delete()
                     if (!isFinishing && !isDestroyed) toast(when (val error = result.exceptionOrNull()) {
@@ -2243,7 +2364,7 @@ class EditorActivity : AppearanceActivity() {
                     })
                     return@ui
                 }
-                val origin = Knowledge.ref(sourcePane.id, snapPage.id, pageRect)
+                val origin = captured.source(sourcePane.id)
                 val meta = org.json.JSONObject().put("source", origin).toString()
                 destination.place(outFile, dim.first, dim.second, meta)
             }
@@ -2252,6 +2373,8 @@ class EditorActivity : AppearanceActivity() {
 
     private fun closeSplitPane(clearMemory: Boolean = true) {
         if (!closeRightResourcesOnly()) return
+        previousMains.clear()
+        previousSecondaries.clear()
         scratchPad?.collapse()
         if (clearMemory && ::leftPane.isInitialized) Prefs.clearSplitMemory(leftPane.id)
         setCropMode(false)
@@ -2279,7 +2402,6 @@ class EditorActivity : AppearanceActivity() {
         return ratio.validSplitRatio().coerceIn(min,1f-min)
     }
 
-    // Reparenting the handle during ACTION_MOVE causes Android to cancel the ongoing gesture.
     private fun resizePanes() {
         (leftHost.layoutParams as LinearLayout.LayoutParams).weight = splitRatio
         (rightHost.layoutParams as LinearLayout.LayoutParams).weight = 1f - splitRatio
@@ -2324,30 +2446,63 @@ class EditorActivity : AppearanceActivity() {
 
     private fun updateSplitPillStyle() = topBar.updateSplit(splitKind != SplitKind.NONE)
 
-    // ========================================================================= Tool State & Popovers
 
     private fun updateBookmarkIcon() {
         val p = notebook.pages.getOrNull(canvas.currentPageIndex())
         val bm = p?.bookmarked == true
-        bookmarkBtn.setImageResource(if (bm) R.drawable.ic_bookmark_filled else R.drawable.ic_mark)
-        bookmarkBtn.imageTintList = ColorStateList.valueOf(if (bm) 0xFFEF4444.toInt() else UiKit.color(this, R.color.icon))
+        pager.setBookmarked(bm)
+    }
+
+    private fun sizeLabel(items: List<PageItem>): String? = when {
+        items.any { it is TextItem } -> "字号"
+        items.isNotEmpty() && items.all { it is Stroke } -> "粗细"
+        else -> null
+    }
+
+    private fun showSelectionSize() {
+        activePopup?.dismiss()
+        activePopup = selBar.selectionSizePanel(canvas)
+    }
+
+    private fun showSelectionFilter(anchor: View) {
+        val source = canvas
+        val selected = source.selection ?: return
+        val types = selected.items.mapTo(linkedSetOf()) { it.selectionType }
+        activePopup = anchor.panel {
+            section("缩小选区")
+            for (type in types) {
+                val icon = when (type) {
+                    SelectionType.INK -> R.drawable.ic_pen
+                    SelectionType.TEXT -> R.drawable.ic_text
+                    SelectionType.IMAGE -> R.drawable.ic_image
+                    SelectionType.TAPE -> R.drawable.ic_lasso
+                }
+                item("只选${type.label}", icon) { source.filterSelection(selected, type) }
+            }
+        }
     }
 
     private fun measureSelectionBar(items: List<PageItem>) {
         val one = items.singleOrNull()
-        selEditBtn.text = if (one is ImageItem) "裁剪与旋转" else "编辑"
-        selEditBtn.visibility = if (one is TextItem || one is ImageItem) View.VISIBLE else View.GONE
+        val first = items.firstOrNull()?.selectionType
+        selFilterBtn.visibility = if (items.any { it.selectionType != first }) View.VISIBLE else View.GONE
+        val formula = items.size in 1..96 && items.all { it is Stroke }
+        selEditBtn.text = if (formula) "绘图" else if (one is ImageItem) when (StudyFigures.spec(one)?.optString("kind")) {
+            "plot" -> "编辑函数"
+            "table" -> "编辑表格"
+            else -> "裁剪与旋转"
+        } else "编辑"
+        selEditBtn.visibility = if (formula || one is TextItem || one is ImageItem) View.VISIBLE else View.GONE
         selColorBtn.visibility = if (items.any { it is Stroke || it is TextItem || it is TapeItem }) View.VISIBLE else View.GONE
-        selWrongBtn.visibility = View.VISIBLE
-        selWrongBtn.text = wrongLabel(items)
-        selCardBtn.text = cardLabel(items)
-        selCardBtn.visibility = View.VISIBLE
+        val size = sizeLabel(items)
+        selSizeBtn.text = size
+        selSizeBtn.visibility = if (size != null) View.VISIBLE else View.GONE
         selCutBtn.visibility = View.VISIBLE
         selDuplicateBtn.visibility = View.VISIBLE
         selBar.visibility = View.VISIBLE
         selBar.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
         val limit = stageOverlayHost.width - UiKit.dp(this, 20f)
-        for (v in listOf(selDuplicateBtn, selCutBtn, selColorBtn, selCardBtn, selWrongBtn)) {
+        for (v in listOf(selDuplicateBtn, selCutBtn, selColorBtn, selSizeBtn)) {
             if (selBar.measuredWidth <= limit) break
             v.visibility = View.GONE
             selBar.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
@@ -2356,7 +2511,6 @@ class EditorActivity : AppearanceActivity() {
 
     private fun positionSelectionBar(r: RectF) {
         val selected = canvas.selection ?: return
-        // Panning moves the same selection. Keep its labels and button layout.
         if (barSelection !== selected || barHostWidth != stageOverlayHost.width || selBar.visibility != View.VISIBLE) {
             measureSelectionBar(selected.items)
             barSelection = selected
@@ -2376,24 +2530,33 @@ class EditorActivity : AppearanceActivity() {
         selBar.x = x; selBar.y = y
     }
 
-    private fun activeStrokeKindIndex(tool: Tool = curTools.tool): Int = when (tool) {
-        Tool.PEN -> 0; Tool.PENCIL -> 1; Tool.BALLPOINT -> 3; Tool.HIGHLIGHTER -> 2; else -> -1
-    }
+    private fun activeStrokeKindIndex(tool: Tool = curTools.tool) = tool.kind?.ordinal ?: -1
 
     private fun onToolClicked(t: Tool, anchor: View) {
         pastePill.visibility = View.GONE
+        val textWasActive = !cropMode && curTools.tool==Tool.TEXT
         if (cropMode) setCropMode(false)
+        if (t.kind != null && t in fixedTools) {
+            rememberPinnedPen(t, fixedTools)
+            defaultToolState.tool = t
+            defaultToolState.lastInk = t
+        }
         if (curTools.tool == t) {
             when (t) {
-                Tool.PEN, Tool.PENCIL, Tool.BALLPOINT, Tool.HIGHLIGHTER -> showStrokeSettingsPopup(t, anchor)
+                Tool.TEXT -> if (textWasActive) {
+                    curTools.tool=curTools.beforeText
+                    applyActiveToolChange()
+                    updateToolUi()
+                }
                 Tool.TAPE -> showTapePopup(anchor)
                 Tool.LASER -> showLaserPopup(anchor)
                 Tool.ERASER -> showEraserPopup(anchor)
-                else -> {}
+                else -> t.kind?.let { showStrokeSettingsPopup(it, anchor) }
             }
             return
         }
         if (t == Tool.ERASER) curTools.beforeEraser = curTools.tool
+        if (t == Tool.TEXT) curTools.beforeText = curTools.tool
         curTools.tool = t
         if (activeStrokeKindIndex(t) >= 0) curTools.lastInk = t
         applyActiveToolChange()
@@ -2418,15 +2581,14 @@ class EditorActivity : AppearanceActivity() {
         val resumed = (cropMode || !hasOwnPalette()) && resumeInk()
         val ts = curTools
         when (ts.tool) {
-            Tool.PEN, Tool.PENCIL, Tool.BALLPOINT, Tool.HIGHLIGHTER -> {
-                val k = activeStrokeKindIndex()
-                if (!resumed && ts.activeColorSlot[k] == slot) showColorPalettePopup(k, slot)
-                else { ts.activeColorSlot[k] = slot; applyActiveToolChange(); saveToolPrefs(); updateToolUi() }
-            }
             Tool.TAPE -> { ts.tapeColor = UiKit.TAPE_COLORS[slot % UiKit.TAPE_COLORS.size]; applyActiveToolChange(); saveToolPrefs(); updateToolUi() }
             Tool.LASER -> { ts.laserColor = laserPalette[slot % laserPalette.size]; applyActiveToolChange(); saveToolPrefs(); updateToolUi() }
             Tool.TEXT -> { ts.textColor = UiKit.INK_COLORS[slot % UiKit.INK_COLORS.size]; applyActiveToolChange(); saveToolPrefs(); updateToolUi() }
-            else -> {}
+            else -> ts.tool.kind?.let { kind ->
+                val k = kind.ordinal
+                if (!resumed && ts.activeColorSlot[k] == slot) showColorPalettePopup(k, slot)
+                else { ts.activeColorSlot[k] = slot; applyActiveToolChange(); savePenPrefs(k); updateToolUi() }
+            }
         }
     }
 
@@ -2434,8 +2596,8 @@ class EditorActivity : AppearanceActivity() {
         val resumed = resumeInk()
         val k = inkIndex()
         val ts = curTools
-        if (!resumed && ts.activeWidthSlot[k] == slot) showWidthSliderPopup(k, slot, anchor)
-        else { ts.activeWidthSlot[k] = slot; applyActiveToolChange(); saveToolPrefs(); updateToolUi() }
+        if (!resumed && ts.activeWidthSlot[k] == slot) showStrokeSettingsPopup(StrokeKind.entries[k], anchor, widthOnly = true)
+        else { ts.activeWidthSlot[k] = slot; applyActiveToolChange(); savePenPrefs(k); updateToolUi() }
     }
 
     private fun updateInputMode() {
@@ -2449,11 +2611,35 @@ class EditorActivity : AppearanceActivity() {
         }
     }
 
+    private var gardenArt: ImageView? = null
+    private var editorTheme: StudioTheme? = null
+    private fun applyStudio() {
+        val theme = Themes.current
+        if (theme == editorTheme) return
+        editorTheme = theme
+        gardenArt?.let { stageOverlayHost.removeView(it) }
+        gardenArt = null
+        if (theme != null && theme.editor) {
+            gardenArt = ImageView(this).apply {
+                wallpaper(theme)
+                alpha = .64f
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            stageOverlayHost.addView(gardenArt, 0, FrameLayout.LayoutParams(-1, -1))
+        }
+        topBar.title.typeface = theme?.typeface ?: android.graphics.Typeface.DEFAULT
+        topBar.title.paint.isFakeBoldText = true
+        rightHost.setBackgroundColor(if (gardenArt == null) Palette.current[R.color.desk] else Color.TRANSPARENT)
+    }
+
     override fun refreshColors() {
+        if (editorTheme != Themes.current) {
+            applyStudio()
+            applyDock()
+        }
         updateInputMode()
         toolBarWrap.refreshStyle()
         topBar.syncState = topBar.syncState
-        rebuildTabBar()
         refreshTopBarForActivePane()
         updateToolUi()
     }
@@ -2463,17 +2649,17 @@ class EditorActivity : AppearanceActivity() {
         if (activeStrokeKindIndex() >= 0) ts.lastInk = ts.tool
         topBar.editingText(ts.tool == Tool.TEXT && !cropMode)
         for ((t, b) in toolBtns) b.isPicked = (ts.tool == t && !cropMode)
-        toolBtns[Tool.BALLPOINT]?.accentColor = ts.colorSlots[3][ts.activeColorSlot[3]]
-        toolBtns[Tool.PEN]?.accentColor = ts.colorSlots[0][ts.activeColorSlot[0]]
-        toolBtns[Tool.PENCIL]?.accentColor = ts.colorSlots[1][ts.activeColorSlot[1]]
-        toolBtns[Tool.HIGHLIGHTER]?.accentColor = ts.colorSlots[2][ts.activeColorSlot[2]]
+        for (kind in StrokeKind.entries) {
+            val k = kind.ordinal
+            toolBtns[kind.tool]?.accentColor = ts.colorSlots[k][ts.activeColorSlot[k]]
+        }
         toolBtns[Tool.TAPE]?.accentColor = ts.tapeColor
         toolBtns[Tool.LASER]?.accentColor = ts.laserColor
 
         val k = inkIndex()
         val ownPalette = !cropMode && hasOwnPalette()
         toolBarWrap.inkOptions(if (cropMode) null else toolBtns[ts.tool]?.glyph,
-            if (ownPalette) -1 else ts.activeColorSlot[k], ts.activeWidthSlot[k])
+            if (ownPalette) -1 else ts.activeColorSlot[k])
         if (!ownPalette) {
             for (i in 0 until 8) { colorDots[i].dotColor = ts.colorSlots[k][i]; colorDots[i].isPicked = ts.activeColorSlot[k] == i }
         } else {
@@ -2487,33 +2673,27 @@ class EditorActivity : AppearanceActivity() {
                 dot.isPicked = color == dot.dotColor
             }
         }
-        val minW = if (k == 2) 6f else 0.5f; val maxW = if (k == 2) 38f else 10f
-        for (i in 0 until WIDTH_SLOT_COUNT) {
-            val norm = ((ts.widthSlots[k][i] - minW) / (maxW - minW)).coerceIn(0f, 1f)
-            widthDots[i].radiusFraction = 0.16f + norm.toDouble().pow(0.55).toFloat() * 0.56f
-            widthDots[i].dotColor = ts.colorSlots[k][ts.activeColorSlot[k]].let { if (k == 2) (it or 0xFF000000.toInt()) else it }
-            widthDots[i].isPicked = ts.activeWidthSlot[k] == i
-            val value = ts.widthSlots[k][i]
-            if (widthDots[i].tag != value) {
-                widthDots[i].tag = value
-                widthDots[i].tooltipText = "笔画粗细 " + String.format(java.util.Locale.getDefault(), "%.2f pt", value)
-            }
+        widthDots.forEachIndexed { i, dot -> updateWidthDot(dot,k,i) }
+    }
+
+    private fun updateWidthDot(dot: WidthDotView, k: Int, slot: Int) {
+        val ts = curTools
+        val value = ts.widthSlots[k][slot]
+        val minW = StrokeKind.entries[k].minWidth
+        val maxW = StrokeKind.entries[k].maxWidth
+        val norm = ((value - minW) / (maxW - minW)).coerceIn(0f, 1f)
+        dot.radiusFraction = 0.16f + norm.toDouble().pow(0.55).toFloat() * 0.56f
+        dot.dotColor = ts.colorSlots[k][ts.activeColorSlot[k]] or 0xFF000000.toInt()
+        dot.isPicked = ts.activeWidthSlot[k] == slot
+        if (dot.tag != value) {
+            dot.tag = value
+            dot.tooltipText = "笔画粗细 " + String.format(java.util.Locale.getDefault(), "%.2f pt", value)
         }
     }
 
     private fun showPopupCard(anchor: View, content: View) {
         activePopup?.dismiss()
-        val wrap = FrameLayout(this).apply {
-            setPadding(UiKit.dp(this@EditorActivity, 14f), UiKit.dp(this@EditorActivity, 12f), UiKit.dp(this@EditorActivity, 14f), UiKit.dp(this@EditorActivity, 12f))
-            background = UiKit.roundBg(UiKit.color(this@EditorActivity, R.color.bar), UiKit.dpF(this@EditorActivity, 14f), UiKit.color(this@EditorActivity, R.color.bar_line), UiKit.dp(this@EditorActivity, 1f))
-            elevation = UiKit.dpF(this@EditorActivity, 8f)
-            addView(content)
-        }
-        val pw = PopupWindow(wrap, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); isOutsideTouchable = true; elevation = UiKit.dpF(this@EditorActivity, 8f)
-        }
-        activePopup = pw
-        pw.showAsDropDown(anchor, -UiKit.dp(this, 40f), UiKit.dp(this, 6f))
+        activePopup = toolBarWrap.showOptions(anchor, content)
     }
 
     private fun customToolColor() {
@@ -2531,54 +2711,61 @@ class EditorActivity : AppearanceActivity() {
         val ts=curTools
         InkColors.show(this,ts.colorSlots[kindIdx][slot],canvas) { c ->
             ts.colorSlots[kindIdx][slot]=c;ts.activeColorSlot[kindIdx]=slot
-            applyActiveToolChange();saveToolPrefs();updateToolUi()
+            applyActiveToolChange();savePenPrefs(kindIdx);updateToolUi()
         }
     }
 
-    private fun showWidthSliderPopup(kindIdx: Int, slot: Int, anchor: View) {
-        val ts = curTools
-        val isHl = kindIdx == 2; val minW = if (isHl) 6f else 0.5f; val maxW = if (isHl) 38f else 10f
-        val cur = ts.widthSlots[kindIdx][slot]
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; minimumWidth = UiKit.dp(this@EditorActivity, 220f) }
-        val lbl = TextView(this).apply { text = "粗细：${String.format(java.util.Locale.getDefault(), "%.1f", cur)} pt"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon)) }
-        val sb = SeekBar(this).apply {
-            max = 100; progress = (((cur - minW) / (maxW - minW)) * 100f).roundToInt().coerceIn(0, 100)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { val w = minW + (maxW - minW) * (p / 100f); ts.widthSlots[kindIdx][slot] = w; lbl.text = "粗细：${String.format(java.util.Locale.getDefault(), "%.1f", w)} pt"; applyActiveToolChange(); updateToolUi() }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) { saveToolPrefs() }
-            })
+    private fun showStrokeSettingsPopup(kind: StrokeKind, anchor: View, widthOnly: Boolean = false) {
+        activePopup?.dismiss()
+        val tools = curTools
+        val k = kind.ordinal
+        val slot = tools.activeWidthSlot[k]
+        val initial = tools.widthSlots[k][slot]
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (!widthOnly) box.addView(TextView(this).apply {
+            text = getString(R.string.ink_pen_settings, kind.label)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(UiKit.color(this@EditorActivity, R.color.icon))
+            paint.isFakeBoldText = true
+            setPadding(0, 0, 0, UiKit.dp(this@EditorActivity, 8f))
+        })
+        box.penWidthControls(kind, initial, if (widthOnly) 220 else 250, { activePopup?.dismiss() }) { width ->
+            if (curTools === tools && tools.widthSlots[k][slot] != width) {
+                tools.widthSlots[k][slot] = width
+                applyActiveToolChange()
+                updateToolUi()
+            }
         }
-        box.addView(lbl); box.addView(sb, LinearLayout.LayoutParams(UiKit.dp(this, 220f), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = UiKit.dp(this@EditorActivity, 6f) })
-        showPopupCard(anchor, box)
-    }
-
-    private fun showStrokeSettingsPopup(t: Tool, anchor: View) {
-        val ts = curTools
-        val k = when (t) { Tool.PEN -> 0; Tool.PENCIL -> 1; Tool.BALLPOINT -> 3; else -> 2 }
-        val name = when (t) { Tool.PEN -> "钢笔设置"; Tool.PENCIL -> "铅笔设置"; Tool.BALLPOINT -> "圆珠笔设置"; else -> "荧光笔设置" }
-        val isHl = k == 2; val minW = if (isHl) 6f else 0.5f; val maxW = if (isHl) 38f else 10f; val slot = ts.activeWidthSlot[k]
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; minimumWidth = UiKit.dp(this@EditorActivity, 250f) }
-        box.addView(TextView(this).apply { text = name; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon)); paint.isFakeBoldText = true; setPadding(0, 0, 0, UiKit.dp(this@EditorActivity, 8f)) })
-        val lbl = TextView(this).apply { text = "当前粗细：${String.format(java.util.Locale.getDefault(), "%.1f", ts.widthSlots[k][slot])} pt"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim)) }
-        val sb = SeekBar(this).apply {
-            max = 100; progress = (((ts.widthSlots[k][slot] - minW) / (maxW - minW)) * 100f).roundToInt().coerceIn(0, 100)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { val w = minW + (maxW - minW) * (p / 100f); ts.widthSlots[k][slot] = w; lbl.text = "当前粗细：${String.format(java.util.Locale.getDefault(), "%.1f", w)} pt"; applyActiveToolChange(); updateToolUi() }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) { saveToolPrefs() }
-            })
-        }
-        box.addView(lbl)
-        box.addView(sb)
-        box.addView(command("压感与笔触", R.drawable.ic_tune) {
+        if (!widthOnly) box.addView(command("压感与笔触", R.drawable.ic_tune) {
             activePopup?.dismiss()
-            PenFeelDialog(this, StrokeKind.entries[k]).show()
+            PenFeelDialog(this, kind).show()
         }.apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             background = UiKit.rippleRound(context, UiKit.color(context, R.color.tool_sel), 12f)
         })
-        showPopupCard(anchor, box)
+        if (!widthOnly) box.addView(command("恢复这支笔的默认设置", R.drawable.ic_undo) {
+            activePopup?.dismiss()
+            confirmResetPen(kind)
+        }.apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL })
+        activePopup = toolBarWrap.showOptions(anchor, box) {
+            if (tools.widthSlots[k][slot] != initial) savePenPrefs(k, tools)
+        }
+    }
+
+    private fun confirmResetPen(kind: StrokeKind) {
+        val tools = curTools
+        AlertDialog.Builder(this).setTitle("恢复${kind.label}的默认设置？")
+            .setMessage("恢复这支笔的颜色、粗细和笔触设置。其他笔和已写下的笔迹不受影响。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("恢复") { _, _ ->
+                if (curTools !== tools) return@setPositiveButton
+                val k = kind.ordinal
+                tools.copyPenFrom(PaneToolState(), k)
+                PenFeel.save(listOf(PenFeel(kind)))
+                applyActiveToolChange()
+                savePenPrefs(k)
+                updateToolUi()
+            }.show()
     }
 
     private fun showTapePopup(anchor: View) {
@@ -2655,13 +2842,18 @@ class EditorActivity : AppearanceActivity() {
             text = "清空当前页所有笔迹"; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(0xFFDC2626.toInt())
             setPadding(0, UiKit.dp(this@EditorActivity, 10f), 0, UiKit.dp(this@EditorActivity, 6f))
             background = UiKit.rippleRound(this@EditorActivity, Color.TRANSPARENT, 8f)
-            setOnClickListener { activePopup?.dismiss(); confirmClearPage() }
+            setOnClickListener { activePopup?.dismiss(); confirmClearPage(strokesOnly = true) }
         })
         showPopupCard(anchor, box)
     }
 
     private fun showRecolorPopup() {
-        InkColors.show(this, curTools.textColor,canvas) { canvas.recolorSelection(it) }
+        val source = canvas
+        val selected = source.selection ?: return
+        val color = selected.inkColor() ?: return
+        InkColors.show(this, color.initial, source, color.mixed) {
+            if (source.selection === selected) source.recolorSelection(it)
+        }
     }
 
     private fun toggleBookmark() {
@@ -2683,17 +2875,21 @@ class EditorActivity : AppearanceActivity() {
             if (!focus) return
             openCreated(book.id)
             val target = leftPane
+            if (target.id != book.id) return
+            studyHome?.dismiss()
             target.canvas.post {
                 if (leftPane === target && target.id == book.id) target.canvas.scrollToPage(page)
             }
         } else {
             if (changed) for (pane in panes) {
+                if (pane.isReadOnlyRef) continue
                 pane.loadedGeneration = Repo.bookGeneration(book.id)
                 pane.canvas.replaceSavedContent(book, if (focus) page else null)
                 pane.savedPage = book.lastPage
             }
             if (!focus) return
             val pane = panes.firstOrNull { !it.isReadOnlyRef } ?: panes.first()
+            studyHome?.dismiss()
             setActivePane(pane)
             pane.canvas.scrollToPage(page)
         }
@@ -2702,8 +2898,33 @@ class EditorActivity : AppearanceActivity() {
     internal fun openStudyBook(id: String) = currentPanes().firstOrNull { it.id==id && !it.isReadOnlyRef }?.notebook
     internal fun saveStudyBook(book: Notebook): Boolean {
         val pane = currentPanes().firstOrNull { it.notebook === book } ?: return false
+        val refreshCover = pane.dirty || pane.pendingSaveSeq != null || pane.coverPending
         pane.dirty = true
-        return savePaneSyncAndCover(pane)
+        return savePaneSyncAndCover(pane, refreshCover)
+    }
+
+    internal fun saveExplanationImages(book: Notebook, page: Page, before: List<PageItem>): Boolean {
+        val pane = currentPanes().firstOrNull { it.notebook === book && !it.isReadOnlyRef } ?: return false
+        if (!saveStudyBook(book)) return false
+        pane.canvas.undo.push(com.inknote.app.ink.Change.Items(page, before, ArrayList(page.items)))
+        return true
+    }
+
+    private fun ActionPanel.rotationCommand(pane: DocPane) {
+        rotationItem(this@EditorActivity, pane.id, pane.viewport) { turns ->
+            dropPreview.clear()
+            pastePill.visibility = View.GONE
+            currentPanes().filter { it.id == pane.id }.forEach { target ->
+                val cv = target.canvas
+                target.viewport.turns = turns
+                target.viewport.doOnLayout {
+                    if (target === activePane && cv.isInfinite && target.id !in sessionSplitDraftIds) miniMap.bind(cv, turns)
+                    if (target === activePane) cv.selection?.let {
+                        positionSelectionBar(cv.boundsIn(stageOverlayHost, cv.selectionScreenRect(it)))
+                    }
+                }
+            }
+        }
     }
 
     private fun openCommands(menu: NotebookMenu, anchor: View) {
@@ -2720,6 +2941,7 @@ class EditorActivity : AppearanceActivity() {
                 NotebookMenu.FILE -> {
                     section(if (splitKind == SplitKind.NONE) "当前笔记" else "当前笔记 · ${book.title}")
                     item("重命名", R.drawable.ic_pen) { promptRename(pane) }
+                    rotationCommand(pane)
                     item("历史版本", R.drawable.ic_history, "预览、恢复或另存为副本") { history() }
                     section("保存到本地")
                     item("整本 PDF", R.drawable.ic_pdf) {
@@ -2738,17 +2960,26 @@ class EditorActivity : AppearanceActivity() {
                 }
                 NotebookMenu.INSERT -> {
                     section("添加内容")
+                    if (!paged) scratchCommand()
                     item("图片", R.drawable.ic_image) { pickImage.launch("image/*") }
+                    item("函数绘图", R.drawable.ic_function_plot) { editFigure(pane, "plot", index) }
+                    item("表格", R.drawable.ic_note_table) { editFigure(pane, "table", index) }
                     item("拍照扫描", R.drawable.ic_scan, "拍照后可手动调整边界") { requestScan() }
                     item("粘贴系统剪贴板", R.drawable.ic_clip, "粘贴外部文字或图片") { pasteSystem() }
                     section("整理笔记")
                     item("框选摘录", R.drawable.ic_crop, "框选页面内容，确认后插入") { setCropMode(true) }
+                    if (paged) cv.offPageExcerpt(index)?.let { image ->
+                        item("找回页外摘录",R.drawable.ic_crop,"把本页的一张页外摘录移回可见位置，可撤销") {
+                            if (!cv.recoverExcerpt(index,image)) toast("无法找回摘录，请检查原图和图层")
+                        }
+                    }
                     item("插入空白", R.drawable.ic_space, "在两行之间拖动，调整间距") { gapMode() }
                 }
                 NotebookMenu.PAGE -> {
                     if (paged) {
                         section("页面与书签")
                         item("页面总览", R.drawable.ic_tiles, "缩略图、书签与页面排序") { openPageOverview() }
+                        if (cv.pageCount > 1) item("跳转页码", R.drawable.ic_focus) { showJumpToPageDialog(pane) }
                         item("在本页后加页", R.drawable.ic_add_sheet) { appendPage() }
                         item(if (page.bookmarked) "取消书签" else "添加书签", R.drawable.ic_mark) { toggleBookmark() }
                         item("编辑书签名称", R.drawable.ic_edit_doc) { promptBookmarkLabel(index) }
@@ -2772,11 +3003,12 @@ class EditorActivity : AppearanceActivity() {
                 }
                 NotebookMenu.READ -> {
                     section("查阅")
-                    item("在文档中搜索", R.drawable.ic_search) {
-                        if (savePaneSyncAndCover(pane)) ContentSearch.dialog(this@EditorActivity, "", book.id) { focusRef(pane, it) }
+                    pane.reading.returnLabel()?.let { label ->
+                        item(label, R.drawable.ic_back) { pane.reading.goBack() }
                     }
+                    item("在文档中搜索", R.drawable.ic_search) { pane.reading.search() }
                     if (pdf) {
-                        item("PDF 目录", R.drawable.ic_list) { PdfReader.outline(this@EditorActivity, book) { cv.scrollToPage(it) } }
+                        item("PDF 目录", R.drawable.ic_list) { PdfReader.outline(this@EditorActivity, book, pane.reading::jump) }
                         if (page.pdfIndex >= 0) item("选取本页文字与高亮", R.drawable.ic_highlighter) {
                             PdfReader.choose(this@EditorActivity, book, index) { lines ->
                                 cv.highlightLines(index, lines, curTools.colorSlots[2][curTools.activeColorSlot[2]])
@@ -2801,9 +3033,16 @@ class EditorActivity : AppearanceActivity() {
                 }
                 NotebookMenu.STUDY -> {
                     section("当前文档")
+                    scratchCommand()
+                    if (pane.isWorkbook && WrongBooks.key(page,book.id)!=null) {
+                        item("查看题目原文", R.drawable.ic_book) { ReviewSource.question(this@EditorActivity,page) }
+                    }
                     if (pdf) item("PDF 批注汇总", R.drawable.ic_highlighter, "筛选重点，生成笔记或导出") {
                         if (currentPanes().all { savePaneSyncAndCover(it) }) {
-                            AnnotationSummary.show(this@EditorActivity, snapshotNotebook(pane), cv::focusPage, ::openCreated)
+                            AnnotationSummary.show(this@EditorActivity, snapshotNotebook(pane), { id, rect ->
+                                pane.reading.remember()
+                                cv.focusPage(id, rect)
+                            }, ::openCreated)
                         }
                     }
                     if (paged) item("试卷练习", R.drawable.ic_study, "重新作答或对照历史答案") {
@@ -2828,11 +3067,17 @@ class EditorActivity : AppearanceActivity() {
     private fun openPageOverview() {
         activeOverviewDialog?.dismiss()
         var dlg: PageOverviewDialog? = null
+        val owner=activePane
         dlg = PageOverviewDialog(this, notebook, nbDir, pdfPages, { canvas.currentPageIndex() }, object : PageOverviewDialog.Callbacks {
-            override fun onJumpToPage(index: Int) { canvas.scrollToPage(index) }
+            override fun onJumpToPage(index: Int) { owner.reading.jump(index) }
             override fun onAddPageAfter(index: Int) { canvas.addPageAfter(index) }
             override fun onDuplicatePage(index: Int) { canvas.duplicatePage(index) }
-            override fun onDeletePage(index: Int) { if (checkpoint("删页前")) canvas.deletePage(index) }
+            override fun onDeletePages(indices:Set<Int>): (() -> Boolean)? {
+                if(activePane!==owner || owner !in currentPanes()) return null
+                if(!checkpoint("删页前",owner) || !owner.canvas.deletePages(indices)) return null
+                return owner.canvas.undo.undoLastAction()
+            }
+            override fun onExportPages(indices: IntArray) = exportSelectedPdf(owner, indices)
             override fun onMovePage(from: Int, to: Int) { canvas.movePage(from, to) }
             override fun onStylePage(index: Int) { showPageStyleDialog(activePane, index) { dlg?.refresh() } }
             override fun onMarginPage(index: Int) { showMarginDialog(index) { dlg?.refresh() } }
@@ -2851,7 +3096,7 @@ class EditorActivity : AppearanceActivity() {
         var rightPct = ((page.marginRight / cw) * 100f).roundToInt().coerceIn(0, 120)
         var topPct = ((page.marginTop / ch) * 100f).roundToInt().coerceIn(0, 120)
         var bottomPct = ((page.marginBottom / ch) * 100f).roundToInt().coerceIn(0, 120)
-        var chosenTpl = page.template; var chosenBg = page.bgColor
+        val paper = PaperSelector(this, initial = PaperChoice(page))
 
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 10f), UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 6f)) }
         box.addView(TextView(this).apply { text = "扩展页边空白区域，方便在 PDF / Word / PPT 书页旁做批注（已有笔迹自动对齐不偏移）"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim)); setPadding(0, 0, 0, UiKit.dp(this@EditorActivity, 10f)) })
@@ -2866,18 +3111,11 @@ class EditorActivity : AppearanceActivity() {
         val presets = listOf("无留白" to intArrayOf(0, 0, 0, 0), "右侧笔记 +45%" to intArrayOf(0, 45, 0, 0), "右侧宽栏 +85%" to intArrayOf(0, 85, 0, 0), "左右双侧 +30%" to intArrayOf(30, 30, 0, 0), "底部演算 +45%" to intArrayOf(0, 0, 0, 45))
         val presetScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val tplBtns = ArrayList<TextView>(); val tplOptions = listOf(Template.BLANK, Template.LINED, Template.GRID, Template.DOTTED)
-        fun styleTpls() {
-            tplOptions.forEachIndexed { i, t ->
-                val sel = t == chosenTpl
-                tplBtns[i].background = UiKit.rippleRound(this, if (sel) UiKit.color(this, R.color.tool_sel) else Color.TRANSPARENT, 8f, if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.bar_line), 1f)
-                tplBtns[i].setTextColor(if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.icon))
-            }
-        }
         presets.forEach { (lbl, vals) ->
             presetRow.addView(UiKit.pillText(this, lbl) {
                 leftPct = vals[0]; rightPct = vals[1]; topPct = vals[2]; bottomPct = vals[3]
-                if (vals.any { it > 0 } && chosenTpl == Template.BLANK) { chosenTpl = Template.LINED; styleTpls() }
+                if (vals.any { it > 0 } && paper.choice.template == Template.BLANK)
+                    paper.select(paper.choice.copy(template = Template.LINED))
                 syncSliders()
             }.apply { elevation = 0f; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = UiKit.dp(this@EditorActivity, 6f) } })
         }
@@ -2901,38 +3139,13 @@ class EditorActivity : AppearanceActivity() {
         addSlider("底部留白", bottomPct) { bottomPct = it }.also { tvB = it.first; sbB = it.second }
 
         box.addView(TextView(this).apply { text = "留白区域底纹"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon)); paint.isFakeBoldText = true; setPadding(0, UiKit.dp(this@EditorActivity, 10f), 0, UiKit.dp(this@EditorActivity, 6f)) })
-        val tplRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tplOptions.forEachIndexed { idx, t ->
-            val b = TextView(this).apply {
-                text = t.label; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 8f))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = if (idx < tplOptions.lastIndex) UiKit.dp(this@EditorActivity, 6f) else 0 }
-                setOnClickListener { chosenTpl = t; styleTpls() }
-            }
-            tplBtns.add(b); tplRow.addView(b)
-        }
-        styleTpls(); box.addView(tplRow)
-
-        box.addView(TextView(this).apply { text = "留白纸张底色"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon)); paint.isFakeBoldText = true; setPadding(0, UiKit.dp(this@EditorActivity, 10f), 0, UiKit.dp(this@EditorActivity, 6f)) })
-        val bgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val bgDots = ArrayList<ColorDotView>()
-        UiKit.PAPER_COLORS.forEach { (col, lbl) ->
-            val w = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-            val dot = ColorDotView(this, 32f).apply {
-                dotColor = col; isPicked = col == chosenBg
-                setOnClickListener { chosenBg = col; bgDots.forEach { d -> d.isPicked = d.dotColor == chosenBg } }
-            }
-            bgDots.add(dot); w.addView(dot)
-            w.addView(TextView(this).apply { text = lbl; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim)) })
-            bgRow.addView(w)
-        }
-        box.addView(bgRow)
+        box.addView(paper.view)
 
         AlertDialog.Builder(this)
             .setTitle("扩展页边留白（第 ${pageIndex + 1} 页）")
             .setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton("应用到全部页面") { _, _ -> if (!checkpoint("批量改留白前")) return@setPositiveButton; canvas.setPageMargins(notebook.pages.indices.toList(), leftPct / 100f, rightPct / 100f, topPct / 100f, bottomPct / 100f, chosenTpl, chosenBg); onDone?.invoke(); toast("已为全部页面应用留白设置") }
-            .setNeutralButton("仅当前页") { _, _ -> canvas.setPageMargins(listOf(pageIndex), leftPct / 100f, rightPct / 100f, topPct / 100f, bottomPct / 100f, chosenTpl, chosenBg); onDone?.invoke(); toast("已为第 ${pageIndex + 1} 页应用留白") }
+            .setPositiveButton("应用到全部页面") { _, _ -> if (!checkpoint("批量改留白前")) return@setPositiveButton; canvas.setPageMargins(notebook.pages.indices.toList(), leftPct / 100f, rightPct / 100f, topPct / 100f, bottomPct / 100f, paper.choice); onDone?.invoke(); toast("已为全部页面应用留白设置") }
+            .setNeutralButton("仅当前页") { _, _ -> canvas.setPageMargins(listOf(pageIndex), leftPct / 100f, rightPct / 100f, topPct / 100f, bottomPct / 100f, paper.choice); onDone?.invoke(); toast("已为第 ${pageIndex + 1} 页应用留白") }
             .setNegativeButton("取消", null).show()
     }
 
@@ -2949,64 +3162,12 @@ class EditorActivity : AppearanceActivity() {
         val targetNb = pane.notebook
         val targetCanvas = pane.canvas
         val page = targetNb.pages.getOrNull(pageIndex) ?: return
-        var chosenTpl = page.template; var chosenBg = page.bgColor
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 14f), UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 8f)) }
-        box.addView(TextView(this).apply { text = if (targetCanvas.isInfinite) "画布底纹" else "纸张模板"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon)); paint.isFakeBoldText = true })
-        val tplBtns = ArrayList<TextView>()
-        val tpls = if (targetCanvas.isInfinite) listOf(Template.BLANK, Template.LINED, Template.GRID, Template.DOTTED) else Template.entries
-        if (chosenTpl !in tpls) chosenTpl = tpls.first()
-        fun refreshTpls() {
-            tpls.forEachIndexed { i, t ->
-                val sel = t == chosenTpl
-                tplBtns[i].background = UiKit.rippleRound(this, if (sel) UiKit.color(this, R.color.tool_sel) else Color.TRANSPARENT, 8f, if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.bar_line), if (sel) 1.5f else 1f)
-                tplBtns[i].setTextColor(if (sel) UiKit.color(this, R.color.brand) else UiKit.color(this, R.color.icon))
-            }
+        PaperPicker(this, PaperChoice(page), targetCanvas.isInfinite, editing = true,
+            allowAll = !targetCanvas.isInfinite && targetNb.pages.size > 1).open { choice, all ->
+            if (all && !checkpoint("批量改纸张前", pane)) return@open
+            targetCanvas.setPageStyle(if (all) targetNb.pages.indices.toList() else listOf(pageIndex), choice)
+            onDone?.invoke()
         }
-        val cols = if (tpls.size == 4) 2 else 3
-        var row: LinearLayout? = null
-        tpls.forEachIndexed { idx, t ->
-            if (idx % cols == 0) { row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, UiKit.dp(this@EditorActivity, 6f), 0, 0) }; box.addView(row) }
-            val b = TextView(this).apply {
-                text = t.label; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 10f), UiKit.dp(this@EditorActivity, 8f), UiKit.dp(this@EditorActivity, 10f))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = if (idx % cols < cols - 1) UiKit.dp(this@EditorActivity, 6f) else 0 }
-                setOnClickListener { chosenTpl = t; refreshTpls() }
-            }
-            tplBtns.add(b); row!!.addView(b)
-        }
-        refreshTpls()
-
-        box.addView(TextView(this).apply { text = "纸张底色"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon)); paint.isFakeBoldText = true; setPadding(0, UiKit.dp(this@EditorActivity, 14f), 0, UiKit.dp(this@EditorActivity, 6f)) })
-        val bgRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val bgDots = ArrayList<ColorDotView>()
-        UiKit.PAPER_COLORS.forEach { (col, label) ->
-            val colWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-            val dot = ColorDotView(this, 36f).apply { dotColor = col; isPicked = col == chosenBg; setOnClickListener { chosenBg = col; bgDots.forEach { d -> d.isPicked = d.dotColor == chosenBg } } }
-            bgDots.add(dot); colWrap.addView(dot)
-            colWrap.addView(TextView(this).apply { text = label; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim)) })
-            bgRow.addView(colWrap)
-        }
-        box.addView(bgRow)
-        val custom=UiKit.pillText(this,"自定义底色") {}
-        custom.setOnClickListener { InkColors.show(this,chosenBg,null) { c->
-            chosenBg=c or -0x1000000;custom.text="底色 #%06X".format(chosenBg and 0xffffff)
-        } }
-        box.addView(custom)
-
-        val dlg = AlertDialog.Builder(this).setTitle(if (targetCanvas.isInfinite) "画布底纹与底色" else "更换纸张样式（第 ${pageIndex + 1} 页）").setView(box)
-            .setPositiveButton("应用") { _, _ ->
-                targetCanvas.setPageStyle(listOf(pageIndex), chosenTpl, chosenBg)
-                onDone?.invoke()
-            }
-            .setNegativeButton("取消", null)
-        if (!targetCanvas.isInfinite && targetNb.pages.size > 1) {
-            dlg.setNeutralButton("应用到全部页面") { _, _ ->
-                if (!checkpoint("批量改纸张前", pane)) return@setNeutralButton
-                targetCanvas.setPageStyle(targetNb.pages.indices.toList(), chosenTpl, chosenBg)
-                onDone?.invoke()
-            }
-        }
-        dlg.show()
     }
 
     private fun showTextDialog(pageIndex: Int, existing: TextItem?, x: Float, y: Float) {
@@ -3028,9 +3189,11 @@ class EditorActivity : AppearanceActivity() {
         box.addView(edit)
         val sizeLbl = TextView(this).apply { text = "字号：${fSize.roundToInt()} pt"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setTextColor(UiKit.color(this@EditorActivity, R.color.icon_dim)); setPadding(0, UiKit.dp(this@EditorActivity, 8f), 0, 2) }
         val sb = SeekBar(this).apply {
-            max = 36; progress = (fSize - 10f).roundToInt().coerceIn(0, 36)
+            min = TextItem.MIN_SIZE
+            max = TextItem.MAX_SIZE
+            progress = fSize.roundToInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { fSize = (p + 10).toFloat(); sizeLbl.text = "字号：${fSize.roundToInt()} pt"; edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, fSize.coerceIn(12f, 30f)) }
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { fSize = p.toFloat(); sizeLbl.text = "字号：${fSize.roundToInt()} pt"; edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, fSize.coerceIn(12f, 30f)) }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
@@ -3070,7 +3233,8 @@ class EditorActivity : AppearanceActivity() {
         builder.show()
     }
 
-    private fun promptRename(pane: DocPane) {
+    private fun promptRename(requested: DocPane) {
+        val pane = if (requested.isReadOnlyRef) (opposite(requested) ?: return) else requested
         if (activePane !== pane) setActivePane(pane)
         val edit = EditText(this).apply { setText(pane.notebook.title); setSelection(text.length); isSingleLine = true }
         val wrap = FrameLayout(this).apply { setPadding(UiKit.dp(this@EditorActivity, 20f), UiKit.dp(this@EditorActivity, 12f), UiKit.dp(this@EditorActivity, 20f), 0); addView(edit) }
@@ -3078,11 +3242,10 @@ class EditorActivity : AppearanceActivity() {
             .setPositiveButton("保存") { _, _ ->
                 val name = edit.text.toString().trim()
                 if (name.isNotEmpty()) {
-                    pane.notebook.title = name
-                    if (leftPane === pane) titleTv.text = name
-                    if (rightPane === pane) rightHeaderTitle.text = name
-                    else if (pane === leftPane && splitKind == SplitKind.SAME_DOC_REF) rightHeaderTitle.text = "$name（对照只读）"
-                    Repo.rename(pane.id, name); pane.dirty = true; scheduleSave(); rebuildTabBar()
+                    currentPanes().filter { it.id == pane.id }.forEach { it.notebook.title = name }
+                    titleTv.text = leftPane.notebook.title
+                    rightPane?.let { updateRightTitle(it) }
+                    Repo.rename(pane.id, name); pane.dirty = true; scheduleSave()
                 }
             }.setNegativeButton("取消", null).show()
     }
@@ -3096,14 +3259,13 @@ class EditorActivity : AppearanceActivity() {
     private fun openCreated(id: String) {
         if (rightPane?.id == id || splitKind == SplitKind.SAME_DOC_REF) closeSplitPane(clearMemory = false)
         if (!loadLeftNotebook(id)) { toast("已保存到书架，请从书架打开"); return }
-        rebuildTabBar()
     }
 
     private fun history() {
         val pane = activePane
         if (!savePaneSyncAndCover(pane)) return
         HistoryDialog.show(this, pane.notebook, pane.canvas.currentPageIndex(), { restored ->
-            for (target in listOfNotNull(leftPane, rightPane).filter { it.id == restored.id }) {
+            for (target in currentPanes().filter { it.id == restored.id && !it.isReadOnlyRef }) {
                 target.loadedGeneration = Repo.bookGeneration(target.id)
                 target.savedPage = restored.lastPage
                 target.coverPending = true
@@ -3141,14 +3303,13 @@ class EditorActivity : AppearanceActivity() {
         cover.addView(controls, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
             topMargin = androidx.core.view.ViewCompat.getRootWindowInsets(root)?.getInsets(WindowInsetsCompat.Type.statusBars())?.top ?: 0
         })
-        val xy = IntArray(2)
+        val mapping = android.graphics.Matrix()
         var outside = false
         cover.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) outside = false
             if (outside) return@setOnTouchListener true
-            cv.getLocationOnScreen(xy)
             val local = MotionEvent.obtain(event)
-            local.offsetLocation(event.rawX - xy[0] - event.x, event.rawY - xy[1] - event.y)
+            local.transform(cover.matrixTo(cv, mapping))
             try {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN &&
                     (local.x !in 0f..cv.width.toFloat() || local.y !in 0f..cv.height.toFloat())) {
@@ -3162,9 +3323,23 @@ class EditorActivity : AppearanceActivity() {
         cancelGap = { exit(false) }; cv.beginGap(); root.addView(cover, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun confirmClearPage() {
-        AlertDialog.Builder(this).setTitle("清空当前页？").setMessage("清空后可通过撤销恢复。")
-            .setPositiveButton("清空") { _, _ -> if (checkpoint("清空前")) canvas.clearPage(canvas.currentPageIndex()) }.setNegativeButton("取消", null).show()
+    private fun confirmClearPage(strokesOnly: Boolean = false) {
+        val pane = activePane
+        val index = pane.canvas.currentPageIndex()
+        val page = pane.notebook.pages.getOrNull(index) ?: return
+        if (page.items.none { (!strokesOnly || it is Stroke) && page.canEdit(it) }) {
+            toast(if (strokesOnly) "本页没有可清除的笔迹" else "本页没有可清除的内容")
+            return
+        }
+        val message = if (strokesOnly) "只清除笔迹和荧光标记，保留文字、图片和胶带。"
+            else "将清除本页的笔迹、文字、图片和胶带。"
+        AlertDialog.Builder(this).setTitle(if (strokesOnly) "清空当前页笔迹？" else "清空当前页？")
+            .setMessage(message + "锁定和隐藏的图层不受影响，清空后可撤销。")
+            .setPositiveButton("清空") { _, _ ->
+                if (activePane === pane && pane.notebook.pages.getOrNull(index) === page && checkpoint("清空前", pane)) {
+                    pane.canvas.clearPage(index, strokesOnly)
+                }
+            }.setNegativeButton("取消", null).show()
     }
 
     private fun confirmDeletePage(idx: Int) {
@@ -3172,9 +3347,39 @@ class EditorActivity : AppearanceActivity() {
             .setPositiveButton("删除") { _, _ -> if (checkpoint("删页前")) canvas.deletePage(idx) }.setNegativeButton("取消", null).show()
     }
 
+    private fun positionReadingTools() {
+        if (!::leftPane.isInitialized) return
+        val rack = toolBarWrap.takeIf { it.parent === stageOverlayHost && it.isShown }
+        scratchHandle.avoidRack(rack)
+        val hud = pager.view.parent as View
+        val overlaps = rack != null && rack.x < hud.right && rack.x + rack.width > hud.left &&
+            rack.y < hud.bottom && rack.y + rack.height > hud.top
+        hud.translationX = if (overlaps && rack.height > rack.width)
+            (rack.x - hud.right).coerceAtLeast(-hud.left.toFloat()) else 0f
+        hud.translationY = if (overlaps && rack.height <= rack.width)
+            (rack.y - hud.bottom).coerceAtLeast(-hud.top.toFloat()) else 0f
+        val rackXY = IntArray(2)
+        rack?.getLocationInWindow(rackXY)
+        val xy = IntArray(2)
+        val gap = UiKit.dp(this,8f)
+        for (pane in currentPanes()) {
+            val shortcuts = pane.reading
+            if (shortcuts.height == 0) continue
+            pane.viewport.getLocationInWindow(xy)
+            val x = xy[0] + shortcuts.left
+            val top = xy[1] + shortcuts.top
+            var offset = if (pane === leftPane && pane.isReadOnlyRef) mainReferencePager.height + gap else 0
+            if (rack != null && x < rackXY[0] + rack.width && x + shortcuts.width > rackXY[0] &&
+                top + offset + shortcuts.height > rackXY[1] && top + offset < rackXY[1] + rack.height) {
+                offset = rackXY[1] + rack.height + gap - top
+            }
+            shortcuts.translationY = offset.coerceIn(0, (pane.viewport.height-shortcuts.height-gap*2).coerceAtLeast(0)).toFloat()
+        }
+    }
+
     private fun applyDock() {
         val root=stageOverlayHost.parent as LinearLayout
-        val dock=Prefs.getInt("toolDock",0).coerceIn(0,4)
+        val dock=Themes.dock
         (toolBarWrap.parent as? ViewGroup)?.removeView(toolBarWrap)
         root.removeView(toolDivider)
         toolBarWrap.translationX=0f
@@ -3205,65 +3410,58 @@ class EditorActivity : AppearanceActivity() {
         }
         updateRackVisibility()
     }
-    private fun toolOrder() = orderedTools()
+    private fun PaneToolState.keepRackPens(previous: List<Tool>? = null) {
+        val fallback = fixedTools.firstOrNull { it.kind != null } ?: return
+        fun keep(tool: Tool) = if (tool.kind != null && tool !in fixedTools &&
+            (previous == null || tool in previous)) fallback else tool
+        tool = keep(tool)
+        lastInk = keep(lastInk)
+        beforeEraser = keep(beforeEraser)
+        beforeText = keep(beforeText)
+    }
+
     private fun arrangeTools() {
-        toolBarWrap.pens.removeAllViews()
-        toolOrder().filterNot { it in listOf(Tool.TEXT, Tool.HAND, Tool.LASSO) }.forEach {
-            toolBarWrap.pens.addView(toolBtns.getValue(it).apply { iconOnly = true })
-        }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun dragHandle(): View {
-        var offset = 0f
-        var dx = 0f
-        return command("⠿") {}.apply {
-            setPadding(0,0,0,0)
-            contentDescription = "拖动工具栏"
-            setOnTouchListener { v, e ->
-                when (e.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.parent.requestDisallowInterceptTouchEvent(true)
-                        dx = e.rawX - toolBarWrap.x
-                        offset = e.rawY - toolBarWrap.y
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        toolBarWrap.x = (e.rawX - dx).coerceIn(0f, maxOf(0, stageOverlayHost.width-toolBarWrap.width).toFloat())
-                        toolBarWrap.y = (e.rawY - offset).coerceIn(0f, maxOf(0, stageOverlayHost.height-toolBarWrap.height).toFloat())
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.parent.requestDisallowInterceptTouchEvent(false)
-                }
-                true
+        val order = orderedTools()
+        val next = rackTools(order)
+        if (next == fixedTools) return
+        val unpinned = order.filter { it.kind != null && it !in next }
+        val previous = fixedTools
+        fixedTools = next
+        toolBarWrap.arrange((next + unpinned).map { toolBtns.getValue(it) }, next.size)
+        defaultToolState.keepRackPens()
+        if (::activePane.isInitialized) {
+            for (pane in currentPanes()) {
+                if (pane.isReadOnlyRef) continue
+                pane.toolState.keepRackPens(previous)
+                pane.canvas.tool = pane.toolState.tool
             }
+            updateToolUi()
         }
-    }
-
-    private fun openPenCase(anchor: View) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val columns = ((resources.configuration.screenWidthDp - 54) / 48).coerceIn(3, 5)
-        toolOrder().chunked(columns).forEach { group ->
-            val row = row()
-            group.forEach { tool ->
-                val ref = toolBtns.getValue(tool)
-                row.addView(ToolButtonView(this, ref.glyph) {
-                    activePopup?.dismiss()
-                    onToolClicked(tool, anchor)
-                }.apply {
-                    accentColor = ref.accentColor
-                    isPicked = ref.isPicked
-                })
-            }
-            box.addView(row)
-        }
-        box.addView(command("调整笔盒与工具栏", R.drawable.ic_tune) {
-            activePopup?.dismiss()
-            openEditorPreferences(SettingsPage.RACK)
-        })
-        showPopupCard(anchor, box)
     }
 
     private fun openInkOptions(anchor: View) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val hidden = orderedTools().filter { tool ->
+            val button = toolBtns.getValue(tool)
+            button.parent === toolBarWrap.pens && button.visibility == View.GONE
+        }
+        for (group in hidden.chunked(4)) {
+            val row = row()
+            for (tool in group) {
+                val ref = toolBtns.getValue(tool)
+                row.addView(ToolButtonView(this, ref.glyph) {
+                    activePopup?.dismiss()
+                    onToolClicked(tool, anchor)
+                }.apply { accentColor = ref.accentColor })
+            }
+            box.addView(row)
+        }
+        box.addView(command("管理笔具", R.drawable.ic_case) {
+            openEditorPreferences(SettingsPage.RACK)
+        }.apply {
+            contentDescription = "管理笔具"
+            background = UiKit.rippleRound(context, UiKit.color(context, R.color.tool_sel), 12f)
+        })
         colorDots.chunked(4).forEachIndexed { line, dots ->
             val row = row()
             dots.forEachIndexed { i, dot ->
@@ -3279,13 +3477,11 @@ class EditorActivity : AppearanceActivity() {
         }
         run {
             val row = row()
-            widthDots.forEachIndexed { i, dot ->
+            val k = inkIndex()
+            for (i in 0 until WIDTH_SLOT_COUNT) {
                 row.addView(WidthDotView(this, 32f).apply {
-                    isPicked = dot.isPicked
-                    dotColor = dot.dotColor
-                    radiusFraction = dot.radiusFraction
-                    contentDescription = dot.contentDescription
-                    tooltipText = dot.tooltipText
+                    contentDescription = "笔画粗细 ${i + 1}"
+                    updateWidthDot(this,k,i)
                     setOnClickListener { activePopup?.dismiss(); onWidthSlotClicked(i, anchor) }
                 })
             }
@@ -3352,10 +3548,11 @@ class EditorActivity : AppearanceActivity() {
         }.show()
     }
 
+    internal fun rackInk() = curTools.colorSlots[inkIndex()]
+
     private fun openEditorPreferences(page: SettingsPage = SettingsPage.LOOK) {
         activePopup?.dismiss()
-        val slots = curTools.colorSlots[inkIndex()]
-        showPreferences(page, slots) { changed ->
+        showPreferences(page, rackInk()) { changed ->
             when (changed) {
                 PreferenceChange.INPUT -> updateInputMode()
                 PreferenceChange.DOCK -> applyDock()
@@ -3363,7 +3560,7 @@ class EditorActivity : AppearanceActivity() {
                 PreferenceChange.ORDER -> arrangeTools()
                 PreferenceChange.INK -> {
                     applyActiveToolChange()
-                    saveToolPrefs()
+                    savePenPrefs(inkIndex())
                     updateToolUi()
                 }
                 PreferenceChange.SPLIT -> {
@@ -3381,12 +3578,13 @@ class EditorActivity : AppearanceActivity() {
     private fun updateRackVisibility() {
         val show = !fullscreen && !Prefs.rackHidden
         toolBarWrap.visibility = if (show) View.VISIBLE else View.GONE
-        toolDivider.visibility = if (show && Prefs.getInt("toolDock",0)<2) View.VISIBLE else View.GONE
-        topBar.setFolded(Prefs.rackHidden, Prefs.getInt("toolDock",0))
+        toolDivider.visibility = if (show && Themes.dock<2) View.VISIBLE else View.GONE
+        topBar.setFolded(Prefs.rackHidden, Themes.dock)
         if (::activePane.isInitialized) {
             pastePill.visibility = View.GONE
             stageOverlayHost.post {
                 if (!isDestroyed) {
+                    positionReadingTools()
                     val cv = activePane.canvas
                     cv.selection?.let { cv.listener?.onSelectionChanged(cv.selectionScreenRect(it)) }
                 }
@@ -3397,7 +3595,6 @@ class EditorActivity : AppearanceActivity() {
     private fun setFullscreen(enable: Boolean) {
         fullscreen = enable
         val vis = if (enable) View.GONE else View.VISIBLE
-        updateTabVisibility()
         topBar.visibility = vis; topDivider.visibility = vis
         updateRackVisibility()
         exitFsBtn.visibility = if (enable) View.VISIBLE else View.GONE
@@ -3406,7 +3603,6 @@ class EditorActivity : AppearanceActivity() {
         if (enable) ctrl.hide(WindowInsetsCompat.Type.systemBars()) else ctrl.show(WindowInsetsCompat.Type.systemBars())
     }
 
-    // ========================================================================= Image Import & Export
 
     private fun chooseRange() {
         val input=EditText(this).apply { hint="例如 3-8，12，16-18";isSingleLine=true }
@@ -3416,9 +3612,16 @@ class EditorActivity : AppearanceActivity() {
         dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val range=runCatching { Exporter.parsePages(input.text.toString(),count) }.getOrNull()
             if(range==null) { input.error="请输入 1 到 $count 的页码或连续范围";return@setOnClickListener }
-            pendingRange=range;exportBookId=notebook.id;dlg.dismiss()
-            createPdfDoc.launch(Exporter.safeFileName(notebook.title+"_选页","pdf"))
+            dlg.dismiss()
+            exportSelectedPdf(activePane, range)
         }
+    }
+
+    private fun exportSelectedPdf(pane: DocPane, indices: IntArray) {
+        if (pane !in currentPanes() || indices.isEmpty()) return
+        pendingRange=indices
+        exportBookId=pane.id
+        createPdfDoc.launch(Exporter.safeFileName(pane.notebook.title+"_选页","pdf"))
     }
 
     private fun pasteSystem() {
@@ -3454,12 +3657,11 @@ class EditorActivity : AppearanceActivity() {
             photoResult.launch(androidx.core.content.FileProvider.getUriForFile(this,packageName+".files",f))
         } catch(_:Exception) { toast("无法启动相机") }
     }
-    // A decode, scan or crop can finish after the user starts writing, switches
-    // panes or turns a page. Only the newly created file belongs to this request.
     private inner class ImageDestination(
         val pane: DocPane,
         index: Int = pane.canvas.currentPageIndex(),
         val original: ImageItem? = null,
+        val avoid: RectF? = null,
     ) {
         private val cv = pane.canvas
         private val page = pane.notebook.pages.getOrNull(index)
@@ -3488,13 +3690,13 @@ class EditorActivity : AppearanceActivity() {
                 currentPanes().none { it.canvas.inputInProgress }
             val placed = when {
                 pi < 0 || pane.isReadOnlyRef || w <= 0 || h <= 0 -> false
-                original == null -> cv.insertImage(file.name, w, h, meta, pi, select)
+                original == null -> cv.insertImage(file.name, w, h, meta, pi, select, avoid)
                 else -> {
                     val b = original.rect
                     val s = minOf(b.width() / w, b.height() / h)
                     val rect = RectF(0f, 0f, w * s, h * s)
                     rect.offset(b.centerX() - rect.centerX(), b.centerY() - rect.centerY())
-                    cv.replaceItem(pi, original, ImageItem(file.name, rect))
+                    cv.replaceItem(pi, original, ImageItem(file.name, rect), meta.takeIf { it.isNotEmpty() })
                 }
             }
             if (!placed) {
@@ -3510,6 +3712,33 @@ class EditorActivity : AppearanceActivity() {
                     toast(if (select) "图片已插入，可拖动或缩放角点调整位置" else "图片已插入第 ${pi + 1} 页")
                 }
             }
+        }
+    }
+
+    private fun editFigure(pane: DocPane, kind: String, index: Int, old: ImageItem? = null, formula: String? = null) {
+        val page = pane.notebook.pages.getOrNull(index) ?: return
+        if (pane.isReadOnlyRef || (if (old == null) !page.canInsert() else !page.canEdit(old))) {
+            toast("请切换到可编辑的图层")
+            return
+        }
+        val avoid = if (formula == null) null else pane.canvas.selection?.bounds?.let { RectF(it) }
+        val destination = ImageDestination(pane,index,old,avoid)
+        try {
+            FigureDialog(this,kind,old?.let(StudyFigures::spec),formula) { spec ->
+                val metadata = Knowledge.meta(old?.meta).put(StudyFigures.KEY,spec).toString()
+                prepare("正在绘制…", {
+                    val image = StudyFigures.render(spec)
+                    try {
+                        val f = File(pane.dir,"fig_${newId()}.png")
+                        Repo.atomicWrite(f) { Exporter.writePng(image,it) }
+                        Triple(f,image.width,image.height)
+                    } finally { image.recycle() }
+                }) { (file,w,h) -> destination.place(file,w,h,metadata) }
+            }.show()
+        } catch (_: IllegalArgumentException) {
+            toast("图表数据不完整，原有内容已保留")
+        } catch (_: org.json.JSONException) {
+            toast("无法读取图表数据")
         }
     }
 
@@ -3544,8 +3773,8 @@ class EditorActivity : AppearanceActivity() {
     private fun followRef(ref:org.json.JSONObject) {
         val id=ref.optString("doc")
         when(id) {
-            leftPane.id -> focusRef(leftPane,ref)
-            rightPane?.id -> rightPane?.let { focusRef(it,ref) }
+            leftPane.id -> { leftPane.reading.remember(); focusRef(leftPane,ref) }
+            rightPane?.id -> rightPane?.let { it.reading.remember(); focusRef(it,ref) }
             else -> {
                 if(!savePaneSyncAndCover(activePane)) return
                 if(Repo.getActive(id)?.type==EntryType.NOTEBOOK && openRightNotebook(id)) {
@@ -3573,14 +3802,20 @@ class EditorActivity : AppearanceActivity() {
         val initial = (anchor as? TextItem)?.text?.takeIf { kind==Study.Kind.WRONG } ?: page.bookmarkLabel.ifEmpty {
             pane.notebook.title + " · 第 " + (sel.page + 1) + " 页"
         }
-        Study.edit(this, meta, kind, initial) { value, practice ->
+        val origin=meta.optJSONObject("source")?.optString("doc")?.ifEmpty { null } ?: pane.id
+        val previewData=org.json.JSONObject()
+        if(sel.items.size>1) previewData.put("members",org.json.JSONArray(sel.items.map { it.uid }))
+        val card=Study.Card(pane.id,page.id,anchor.uid,initial,previewData,origin,null)
+        val snapshot=Notebook(pane.id,pane.notebook.title,arrayListOf(page.snapshotCopy()),pane.notebook.pdfFile)
+        val canCrop=sel.items.size==1 && anchor is ImageItem && meta.has("source")
+        Study.edit(this,meta,kind,initial,canCrop,{ Study.picture(card,false,true,snapshot) }) { value, practice ->
             val updated = Knowledge.meta(value)
             val record = updated.optJSONObject(kind.key)
             if (record != null && !record.has("origin")) {
-                record.put("origin", meta.optJSONObject("source")?.optString("doc")?.ifEmpty { null } ?: pane.id)
+                record.put("origin",origin)
             }
             if (record != null && sel.items.size > 1 && Study.record(meta, kind) == null) {
-                record.put("members", org.json.JSONArray(sel.items.map { it.uid }))
+                record.put("members",previewData.getJSONArray("members"))
             }
             if (pane !in currentPanes() || page.items.none { it === anchor } || !page.canEdit(anchor)) {
                 toast("选区已改变，请重新选择")
@@ -3590,7 +3825,11 @@ class EditorActivity : AppearanceActivity() {
             if (record != null && (practice || kind==Study.Kind.WRONG)) {
                 if (!currentPanes().all { savePaneSyncAndCover(it) }) return@edit
                 Study.practice(this, kind, pane.id, page.id, anchor.uid, practice)
-            } else toast(if (record == null) "已移出${kind.label}" else "已保存到${kind.label}")
+            } else toast(when {
+                record!=null -> "已保存到${kind.label}"
+                kind==Study.Kind.WRONG -> "已解除错题标记，已生成的练习页会保留"
+                else -> "已移除卡片"
+            })
         }
     }
 
@@ -3606,7 +3845,8 @@ class EditorActivity : AppearanceActivity() {
             pane.canvas.setMeta(selection.page, first, meta.toString())
         }
         activePopup = anchor.panel {
-            val hidden = selCutBtn.visibility == View.GONE || selDuplicateBtn.visibility == View.GONE ||
+            val size = sizeLabel(selection.items)?.takeIf { selSizeBtn.visibility == View.GONE }
+            val hidden = size != null || selCutBtn.visibility == View.GONE || selDuplicateBtn.visibility == View.GONE ||
                 (selColorBtn.visibility == View.GONE && selection.items.any { it !is ImageItem })
             if (hidden || item is TextItem || item is ImageItem) {
                 section("选中内容")
@@ -3614,11 +3854,12 @@ class EditorActivity : AppearanceActivity() {
                 if (selDuplicateBtn.visibility == View.GONE) item("再制", R.drawable.ic_copy) { canvas.duplicateSelection() }
                 if (selColorBtn.visibility == View.GONE && selection.items.any { it !is ImageItem })
                     item("改色", R.drawable.ic_palette) { showRecolorPopup() }
+                if (size != null) item(size, R.drawable.ic_text_size) { showSelectionSize() }
                 if (item is TextItem || item is ImageItem) item("复制到系统剪贴板", R.drawable.ic_clip) {
                     val cm = getSystemService(android.content.ClipboardManager::class.java)
                     when (item) {
-                        is TextItem -> cm.setPrimaryClip(android.content.ClipData.newPlainText("墨记", item.text))
-                        is ImageItem -> cm.setPrimaryClip(android.content.ClipData.newUri(contentResolver, "墨记",
+                        is TextItem -> cm.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.app_name), item.text))
+                        is ImageItem -> cm.setPrimaryClip(android.content.ClipData.newUri(contentResolver, getString(R.string.app_name),
                             androidx.core.content.FileProvider.getUriForFile(this@EditorActivity,
                                 packageName + ".files", File(nbDir, item.fileName))))
                         else -> Unit
@@ -3630,7 +3871,7 @@ class EditorActivity : AppearanceActivity() {
                 for (key in listOf("source", "inkLink")) {
                     val ref = meta.optJSONObject(key) ?: continue
                     val label = if (key == "source") "原文" else "关联位置"
-                    item("打开$label", R.drawable.ic_link, Repo.getActive(ref.optString("doc"))?.name ?: "已移除") { followRef(ref) }
+                    item("打开$label", R.drawable.ic_link, Repo.getActive(ref.optString("doc"))?.name ?: "已移除") { Knowledge.chooseSource(this@EditorActivity,ref,::followRef) }
                     item(if (key == "source") "解除原文关联" else "解除关联", R.drawable.ic_close) { store(key, null) }
                 }
             }
@@ -3698,12 +3939,10 @@ class EditorActivity : AppearanceActivity() {
         val pdfFile = pane.notebook.pdfFile?.let { File(dir, it) }?.takeIf { it.exists() }
         toast("正在生成 PDF…")
         App.bg {
-            val localPdf = pdfFile?.let { try { PdfPages(it) } catch (_: Exception) { null } }
             try {
-                val f = Exporter.exportPdfToFile(this, title, snap, dir, localPdf)
+                val f = Exporter.exportPdfToFile(this, title, snap, dir, pdfFile)
                 App.ui { if (!isFinishing && !isDestroyed) Exporter.shareFile(this, f, "application/pdf", "分享 PDF 笔记") }
             } catch (e: Exception) { e.printStackTrace(); App.ui { if (!isFinishing && !isDestroyed) toast("导出 PDF 失败：${e.message}") } }
-            finally { localPdf?.close() }
         }
     }
 
@@ -3738,13 +3977,11 @@ class EditorActivity : AppearanceActivity() {
         val pdfFile = pane.notebook.pdfFile?.let { File(dir, it) }?.takeIf { it.exists() }
         toast("正在保存 PDF…")
         App.bg {
-            val localPdf = pdfFile?.let { try { PdfPages(it) } catch (_: Exception) { null } }
             try {
                 val out = contentResolver.openOutputStream(uri) ?: throw java.io.IOException("无法写入目标文件")
-                out.use { Exporter.exportPdf(snap, dir, localPdf, it) }
+                out.use { Exporter.exportPdf(snap, dir, pdfFile, it) }
                 App.ui { if (!isFinishing && !isDestroyed) toast("PDF 已保存") }
             } catch (e: Exception) { e.printStackTrace(); App.ui { if (!isFinishing && !isDestroyed) toast("保存 PDF 失败") } }
-            finally { localPdf?.close() }
         }
     }
 
@@ -3768,15 +4005,12 @@ class EditorActivity : AppearanceActivity() {
         }
     }
 
-    // ========================================================================= Save & Prefs
 
     private fun scheduleSave() {
         if (LanSync.paired && autoSync) {
             if (topBar.syncState != "待同步") topBar.syncState = "待同步"
             scheduleLive(1750)
         }
-        // Normal pauses save promptly. Continuous handwriting must not push
-        // the pending save back indefinitely, even across two active panes.
         val now = android.os.SystemClock.uptimeMillis()
         if (saveBy == 0L) saveBy = now + 12_000L
         App.main.removeCallbacks(autoSaveRunnable)
@@ -3788,66 +4022,88 @@ class EditorActivity : AppearanceActivity() {
         return Notebook(pane.notebook.id, pane.notebook.title, pages, pane.notebook.pdfFile, pane.notebook.lastPage, pane.notebook.layoutMode)
     }
 
+    private inline fun runPaneSave(pane: DocPane, showError: Boolean, save: () -> Unit): Boolean {
+        val message = try {
+            save()
+            return true
+        } catch (_: OutOfMemoryError) {
+            "内存不足，请释放内存后重试"
+        } catch (e: Exception) {
+            e.printStackTrace()
+            e.message ?: "请重试"
+        }
+        pane.pendingSaveSeq = null
+        pane.dirty = true
+        pane.retry.visibility = View.VISIBLE
+        if (showError) toast("保存失败：$message")
+        return false
+    }
+
     private fun savePaneAsync(pane: DocPane) {
         if (!pane.dirty || pane.isReadOnlyRef || pane.id in deletedDraftIds) return
+        if (pane.loadedGeneration != Repo.bookGeneration(pane.id)) {
+            pane.retry.visibility = View.VISIBLE
+            return
+        }
         if (pane.pendingSaveSeq != null) {
             scheduleSave()
             return
         }
-        pane.dirty = false
-        val snap = snapshotNotebook(pane)
-        val seq = Repo.nextSaveSeq(snap.id)
-        pane.pendingSaveSeq = seq
-        App.saveBg {
-            val saved = try {
-                Repo.saveNotebookBytesOrdered(snap.id, NotebookSerializer.write(snap), seq, requireActiveEntry = true)
-                    .also { if (it) Repo.touch(snap.id) }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                false
-            }
-            App.ui {
+        runPaneSave(pane, showError = false) {
+            val snap = snapshotNotebook(pane)
+            val seq = Repo.nextSaveSeq(snap.id)
+            val generation = pane.loadedGeneration
+            pane.pendingSaveSeq = seq
+            pane.dirty = false
+            var saved = false
+            val complete = Runnable {
                 if (pane.pendingSaveSeq == seq) {
                     pane.pendingSaveSeq = null
                     if (saved) {
                         pane.savedPage = snap.lastPage
                         pane.coverPending = true
+                        if (!pane.dirty) pane.retry.visibility = View.GONE
                     } else {
                         pane.dirty = true
-                        if (!isFinishing && !isDestroyed) toast("自动保存失败，请重试")
+                        pane.retry.visibility = View.VISIBLE
                     }
+                }
+            }
+            App.saveBg {
+                try {
+                    saved = Repo.saveNotebookOrdered(snap, seq, expectedGeneration = generation)
+                        .also { if (it) Repo.touch(snap.id) }
+                } finally {
+                    App.main.post(complete)
                 }
             }
         }
     }
 
-    private fun savePaneSyncAndCover(pane: DocPane): Boolean {
+    private fun savePaneSyncAndCover(pane: DocPane, refreshCover: Boolean = true): Boolean {
         if (pane.isReadOnlyRef || pane.id in deletedDraftIds) return true
-        if (pane.loadedGeneration != Repo.bookGeneration(pane.id)) return !pane.dirty && pane.pendingSaveSeq == null
-        val wasDirty = pane.dirty || pane.pendingSaveSeq != null
-        if (!wasDirty && pane.savedPage == pane.notebook.lastPage) {
-            // Opening search, study, split or an export dialog must not
-            // serialize an unchanged notebook or invalidate live sync.
-            if (pane.coverPending) pane.canvas.snapshotPage(0)?.let { updateCover(pane, it) }
-            return true
+        if (pane.loadedGeneration != Repo.bookGeneration(pane.id)) {
+            if (!pane.dirty && pane.pendingSaveSeq == null) return true
+            pane.retry.visibility = View.VISIBLE
+            toast("本机文档已有更新，当前修改尚未保存，可先导出 PDF")
+            return false
         }
-        val snap = snapshotNotebook(pane)
-        pane.pendingSaveSeq = null
-        val seq = Repo.nextSaveSeq(snap.id)
-        try {
-            val bytes = NotebookSerializer.write(snap)
-            check(Repo.saveNotebookBytesOrdered(snap.id, bytes, seq, requireActiveEntry = true)) { "文档已移除或已有更新" }
+        val wasDirty = pane.dirty || pane.pendingSaveSeq != null
+        return runPaneSave(pane, showError = true) {
+            if (!wasDirty && pane.savedPage == pane.notebook.lastPage) {
+                if (pane.coverPending) pane.canvas.snapshotPage(0)?.let { updateCover(pane, it) }
+                return@runPaneSave
+            }
+            val snap = snapshotNotebook(pane)
+            pane.pendingSaveSeq = null
+            val seq = Repo.nextSaveSeq(snap.id)
+            check(Repo.saveNotebookOrdered(snap, seq, expectedGeneration = pane.loadedGeneration)) { "文档已移除或已有更新" }
             if (wasDirty) Repo.touch(snap.id)
             pane.savedPage = snap.lastPage
             pane.dirty = false
-        } catch (e: Exception) {
-            e.printStackTrace()
-            pane.dirty = true
-            toast("保存失败：${e.message}")
-            return false
+            pane.retry.visibility = View.GONE
+            if (refreshCover && (wasDirty || pane.coverPending)) snap.pages.firstOrNull()?.let { updateCover(pane, it) }
         }
-        if (wasDirty || pane.coverPending) snap.pages.firstOrNull()?.let { updateCover(pane, it) }
-        return true
     }
 
     private fun updateCover(pane: DocPane, first: Page) {
@@ -3860,7 +4116,9 @@ class EditorActivity : AppearanceActivity() {
 
     private fun loadToolPrefs() {
         val ts = defaultToolState
-        for (k in 0..3) {
+        ts.tool = lastPinnedPen()
+        ts.lastInk = ts.tool
+        for (k in StrokeKind.entries.indices) {
             ts.activeColorSlot[k] = Prefs.getInt("cSlot_$k", ts.activeColorSlot[k]).coerceIn(0, 7)
             ts.activeWidthSlot[k] = Prefs.getInt("w5Slot_$k", ts.activeWidthSlot[k]).coerceIn(0, WIDTH_SLOT_COUNT - 1)
             for (i in 0..7) ts.colorSlots[k][i] = Prefs.getInt("c_${k}_$i", ts.colorSlots[k][i])
@@ -3875,15 +4133,19 @@ class EditorActivity : AppearanceActivity() {
         ts.laserColor = Prefs.getInt("laserColor", 0xFFEF4444.toInt())
     }
 
+    private fun savePenPrefs(k: Int, ts: PaneToolState = curTools) {
+        defaultToolState.copyPenFrom(ts, k)
+        Prefs.editTools {
+            putInt("cSlot_$k", ts.activeColorSlot[k]); putInt("w5Slot_$k", ts.activeWidthSlot[k])
+            for (i in 0..7) putInt("c_${k}_$i", ts.colorSlots[k][i])
+            for (i in 0 until WIDTH_SLOT_COUNT) putFloat("w5_${k}_$i", ts.widthSlots[k][i])
+        }
+    }
+
     private fun saveToolPrefs() {
         val ts = curTools
-        defaultToolState.copyFrom(ts)
+        defaultToolState.copyAccessoriesFrom(ts)
         Prefs.editTools {
-            for (k in 0..3) {
-                putInt("cSlot_$k", ts.activeColorSlot[k]); putInt("w5Slot_$k", ts.activeWidthSlot[k])
-                for (i in 0..7) putInt("c_${k}_$i", ts.colorSlots[k][i])
-                for (i in 0 until WIDTH_SLOT_COUNT) putFloat("w5_${k}_$i", ts.widthSlots[k][i])
-            }
             putInt("eraserPartial", if (ts.eraserPartial) 1 else 0); putFloat("eraserSize", ts.eraserSizeDp)
             putFloat("textSize", ts.textSize); putInt("textColor", ts.textColor)
             putInt("tapeColor", ts.tapeColor); putFloat("tapeWidth", ts.tapeThickness); putInt("laserColor", ts.laserColor)
@@ -3892,7 +4154,7 @@ class EditorActivity : AppearanceActivity() {
 
     private fun applyToolStateToCanvas(cv: InkCanvasView, ts: PaneToolState) {
         cv.tool = ts.tool
-        for (k in 0..3) { cv.strokeColor[k] = ts.colorSlots[k][ts.activeColorSlot[k]]; cv.strokeWidth[k] = ts.widthSlots[k][ts.activeWidthSlot[k]] }
+        for (k in StrokeKind.entries.indices) { cv.strokeColor[k] = ts.colorSlots[k][ts.activeColorSlot[k]]; cv.strokeWidth[k] = ts.widthSlots[k][ts.activeWidthSlot[k]] }
         cv.eraserPartial = ts.eraserPartial; cv.eraserSizeDp = ts.eraserSizeDp
         cv.textSize = ts.textSize; cv.textColor = ts.textColor
         cv.tapeColor = ts.tapeColor; cv.tapeThickness = ts.tapeThickness; cv.laserColor = ts.laserColor

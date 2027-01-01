@@ -5,23 +5,19 @@ import android.graphics.RectF
 import com.inknote.app.model.Stroke
 import com.inknote.app.model.StrokeKind
 import com.inknote.app.model.StrokeTip
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.pow
 
-/** Constant widths use round centerlines. Varying pressure uses a filled outline. */
 object StrokeBuilder {
 
-    // If even full pressure is thinner than the display minimum, draw one
-    // round centerline. It stays continuous through very tight reversals.
     fun useCenterline(constantWidth: Boolean, width: Float, minInkWidth: Float) =
         constantWidth || (minInkWidth > 0f && width <= minInkWidth)
 
     fun pathFor(s: Stroke, minInkWidth: Float = 0f): Path {
         val key = if (s.constantWidth) 0f else minOf(minInkWidth, s.width)
         s.cachedPath?.let {
-            // Reuse an outline across zooms whenever both minimum widths
-            // are below its narrowest point, including the tapered ends.
             if (it.minimumWidth == key || maxOf(it.minimumWidth, key) <= it.naturalMinimum) return it.path
         }
         val path = Path()
@@ -45,9 +41,6 @@ object StrokeBuilder {
         return out
     }
 
-    /** Keep completed curves in a native path. Only the tip can still change
-     * from pressure taper, smoothing or prediction. Draw once so overlapping
-     * sections of translucent ink have the same opacity as the final stroke. */
     internal class LivePath {
         private val prefix = Path()
         private var done = 0
@@ -73,8 +66,7 @@ object StrokeBuilder {
                 build(kind, pts, count, width, line, out)
                 return
             }
-            // Keep the last unfixed point, its neighbour and the four taper points.
-            val stable = realCount - if (line) 2 else 6
+            val stable = realCount - 2 - if (line) 0 else taperSamples(kind)
             if (stable - done >= 64) {
                 if (line) centerline(pts, done, stable, count, prefix)
                 else outline(kind, pts, done, stable, count, width, prefix, minimumRadius, tip)
@@ -88,22 +80,37 @@ object StrokeBuilder {
 
     private const val PEN_POWER = .72f
     private const val PENCIL_POWER = .9f
+    private const val BRUSH_POWER = 1.1f
+
+    private fun taperSamples(kind: StrokeKind) = if (kind == StrokeKind.BRUSH) 8 else 4
 
     fun radius(kind: StrokeKind, width: Float, pressure: Float): Float {
         val p = pressure.coerceIn(0f, 1f)
         return when (kind) {
             StrokeKind.PEN -> width * 0.5f * (0.16f + 0.84f * p.pow(PEN_POWER))
             StrokeKind.PENCIL -> width * 0.5f * (0.36f + 0.64f * p.pow(PENCIL_POWER))
-            StrokeKind.BALLPOINT, StrokeKind.HIGHLIGHTER -> width * 0.5f
+            StrokeKind.BRUSH -> width * 0.5f * (0.06f + 0.94f * p.pow(BRUSH_POWER))
+            StrokeKind.BALLPOINT, StrokeKind.HIGHLIGHTER,
+            StrokeKind.CHISEL, StrokeKind.DASHED -> width * 0.5f
         }
     }
 
-    /** Inverse of the native width law, used only when configuring a pen. */
     internal fun pressureForWidth(kind: StrokeKind, ratio: Float): Float {
         val base = radius(kind, 2f, 0f)
         if (base >= 1f) return 1f
-        val exponent = if (kind == StrokeKind.PEN) PEN_POWER else PENCIL_POWER
+        val exponent = when (kind) {
+            StrokeKind.PEN -> PEN_POWER
+            StrokeKind.BRUSH -> BRUSH_POWER
+            else -> PENCIL_POWER
+        }
         return ((ratio - base) / (1f - base)).coerceIn(0f, 1f).pow(1f / exponent)
+    }
+
+    private fun isCorner(pts: FloatArray, k: Int): Boolean {
+        val ax = pts[k] - pts[k - 3]; val ay = pts[k + 1] - pts[k - 2]
+        val bx = pts[k + 3] - pts[k]; val by = pts[k + 4] - pts[k + 1]
+        val dot = ax * bx + ay * by
+        return dot < 0f || abs(ax * by - ay * bx) > 1.7320508f * dot
     }
 
     private fun centerline(pts: FloatArray, from: Int, to: Int, n: Int, path: Path) {
@@ -114,7 +121,11 @@ object StrokeBuilder {
         for (i in maxOf(1, from) until minOf(to, n - 1)) {
             val x = pts[i * 3]; val y = pts[i * 3 + 1]
             val nx = pts[(i + 1) * 3]; val ny = pts[(i + 1) * 3 + 1]
-            path.quadTo(x, y, (x + nx) / 2f, (y + ny) / 2f)
+            val mx = (x + nx) * .5f; val my = (y + ny) * .5f
+            if (isCorner(pts, i * 3)) {
+                path.lineTo(x, y)
+                path.lineTo(mx, my)
+            } else path.quadTo(x, y, mx, my)
         }
         if (to == n) path.lineTo(pts[(n - 1) * 3], pts[(n - 1) * 3 + 1])
     }
@@ -127,6 +138,14 @@ object StrokeBuilder {
         var rx = FloatArray(256)
         var ry = FloatArray(256)
         val capRect = RectF()
+        val shortFlick = FloatArray(9 * 3)
+        fun edges(j: Int, x: Float, y: Float, tx: Float, ty: Float) {
+            val len = hypot(tx, ty)
+            val nx = if (len < 1e-5f) 0f else -ty / len * rad[j]
+            val ny = if (len < 1e-5f) rad[j] else tx / len * rad[j]
+            lx[j] = x + nx; ly[j] = y + ny
+            rx[j] = x - nx; ry[j] = y - ny
+        }
         fun ensure(n: Int) {
             if (rad.size < n) {
                 val cap = maxOf(n, rad.size * 2)
@@ -142,21 +161,28 @@ object StrokeBuilder {
 
     private val tlScratch = ThreadLocal.withInitial { Scratch() }
 
-    // Adjacent sections meet at the same two midpoints. Their shared edge
-    // cancels under non-zero winding, including on a tight loop.
     private fun outline(kind: StrokeKind, pts: FloatArray, from: Int, to: Int, n: Int, width: Float,
                         path: Path, minimumRadius: Float, tip: StrokeTip): Float {
+        if (n == 2 && kind == StrokeKind.BRUSH && tip.tapered &&
+            hypot(pts[3] - pts[0], pts[4] - pts[1]) > width) {
+            val samples = tlScratch.get()!!.shortFlick
+            for (i in 0..8) {
+                val t = i / 8f
+                for (k in 0..2) samples[i * 3 + k] = (1f - t) * pts[k] + t * pts[3 + k]
+            }
+            return outline(kind, samples, 0, 9, 9, width, path, minimumRadius, tip)
+        }
         var naturalMinimum = Float.POSITIVE_INFINITY
         val first = maxOf(0, from - 1)
         val last = minOf(n - 1, to)
         val sc = tlScratch.get()!!
         sc.ensure(last - first + 3)
         val rad = sc.rad; val tmp = sc.tmp
-        val lx = sc.lx; val ly = sc.ly; val rx = sc.rx; val ry = sc.ry
+        var start = 0
         for (i in maxOf(0, first - 1)..minOf(n - 1, last + 1)) {
             tmp[i - first + 1] = radius(kind, width, pts[i * 3 + 2])
         }
-        val taper = minOf(4, n / 3)
+        val taper = minOf(taperSamples(kind), n / 3)
         val endLowP = pts[(n - 1) * 3 + 2] < 0.25f
         for (i in first..last) {
             val j = i - first
@@ -168,6 +194,9 @@ object StrokeBuilder {
                 if (amount < 0) {
                     val f = 0.55f + 0.45f * (edge + 1) / (taper + 1)
                     r *= if (i == edge) f else if (endLowP) f * 0.72f else maxOf(f, 0.75f)
+                } else if (kind == StrokeKind.BRUSH) {
+                    val t = (taper - edge).toFloat() / taper
+                    r *= 1f - 0.0095f * amount * t * t * (2f - t)
                 } else {
                     r *= 1f - 0.0095f * amount * (taper - edge) / taper
                 }
@@ -175,41 +204,52 @@ object StrokeBuilder {
             naturalMinimum = minOf(naturalMinimum, r)
             r = maxOf(r, minimumRadius)
             rad[j] = r
-            val a = maxOf(0, i - 1) * 3; val b = minOf(n - 1, i + 1) * 3
-            val x = pts[i * 3]; val y = pts[i * 3 + 1]
-            var tx = pts[b] - pts[a]; var ty = pts[b + 1] - pts[a + 1]
-            var len = hypot(tx, ty)
-            if (len < 1e-5f) {
-                tx = x - pts[a]; ty = y - pts[a + 1]
-                len = hypot(tx, ty)
-                if (len < 1e-5f) { tx = 1f; ty = 0f; len = 1f }
+            val k = i * 3
+            val x = pts[k]; val y = pts[k + 1]
+            if (i > 0 && i < n - 1 && isCorner(pts, k)) {
+                if (i > first) sc.edges(j, x, y, x - pts[k - 3], y - pts[k - 2])
+                if (i > first && i < last) {
+                    section(path, pts, first, sc, start, j, from == 0 || start > 0, true)
+                    start = j
+                }
+                if (i < last) sc.edges(j, x, y, pts[k + 3] - x, pts[k + 4] - y)
+            } else {
+                val a = maxOf(0, i - 1) * 3; val b = minOf(n - 1, i + 1) * 3
+                sc.edges(j, x, y, pts[b] - pts[a], pts[b + 1] - pts[a + 1])
             }
-            val nx = -ty / len * r; val ny = tx / len * r
-            lx[j] = x + nx; ly[j] = y + ny
-            rx[j] = x - nx; ry[j] = y - ny
         }
-        val end = last - first
-        if (from == 0) path.moveTo(lx[0], ly[0])
-        else path.moveTo((lx[0] + lx[1]) / 2f, (ly[0] + ly[1]) / 2f)
-        for (j in 1 until end) {
-            path.quadTo(lx[j], ly[j], (lx[j] + lx[j + 1]) / 2f, (ly[j] + ly[j + 1]) / 2f)
+        section(path, pts, first, sc, start, last - first, from == 0 || start > 0, to == n)
+        return naturalMinimum
+    }
+
+    private fun section(path: Path, pts: FloatArray, first: Int, sc: Scratch, start: Int, end: Int,
+                        capStart: Boolean, capEnd: Boolean) {
+        val lx = sc.lx; val ly = sc.ly; val rx = sc.rx; val ry = sc.ry
+        if (capStart) path.moveTo(lx[start], ly[start])
+        else path.moveTo((lx[start] + lx[start + 1]) * .5f, (ly[start] + ly[start + 1]) * .5f)
+        for (j in start + 1 until end) {
+            path.quadTo(lx[j], ly[j], (lx[j] + lx[j + 1]) * .5f, (ly[j] + ly[j + 1]) * .5f)
         }
-        if (to == n) {
+        if (capEnd) {
+            val k = (first + end) * 3
             path.lineTo(lx[end], ly[end])
-            cap(path, sc.capRect, pts[last * 3], pts[last * 3 + 1], rad[end], lx[end], ly[end])
+            cap(path, sc.capRect, pts[k], pts[k + 1], sc.rad[end], lx[end], ly[end])
             path.lineTo(rx[end], ry[end])
         } else {
-            path.lineTo((rx[end - 1] + rx[end]) / 2f, (ry[end - 1] + ry[end]) / 2f)
+            if (end == start + 1) path.lineTo((lx[start] + lx[end]) * .5f, (ly[start] + ly[end]) * .5f)
+            path.lineTo((rx[end - 1] + rx[end]) * .5f, (ry[end - 1] + ry[end]) * .5f)
         }
-        for (j in end - 1 downTo 1) {
-            path.quadTo(rx[j], ry[j], (rx[j] + rx[j - 1]) / 2f, (ry[j] + ry[j - 1]) / 2f)
+        for (j in end - 1 downTo start + 1) {
+            path.quadTo(rx[j], ry[j], (rx[j] + rx[j - 1]) * .5f, (ry[j] + ry[j - 1]) * .5f)
         }
-        if (from == 0) {
-            path.lineTo(rx[0], ry[0])
-            cap(path, sc.capRect, pts[0], pts[1], rad[0], rx[0], ry[0])
+        if (capStart) {
+            val k = (first + start) * 3
+            path.lineTo(rx[start], ry[start])
+            cap(path, sc.capRect, pts[k], pts[k + 1], sc.rad[start], rx[start], ry[start])
+        } else if (end == start + 1) {
+            path.lineTo((rx[start] + rx[end]) * .5f, (ry[start] + ry[end]) * .5f)
         }
         path.close()
-        return naturalMinimum
     }
 
     private fun cap(path: Path, rect: RectF, x: Float, y: Float, r: Float, edgeX: Float, edgeY: Float) {

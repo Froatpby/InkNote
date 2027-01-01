@@ -20,19 +20,13 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.*
 
-/**
- * Interactive GPU-accelerated vector Mind Map renderer & editor canvas for `.xmind` sheets.
- * Supports Balanced Mind Map and Right Logic Tree layouts, node selection, double-tap editing,
- * long-press context menus, fold/unfold subtrees, notes badges, labels, search highlights,
- * pinch-zoom, pan & fling, and high-res PDF/PNG export.
- */
 class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = null) : View(ctx, attrs) {
 
     class NodeBox(
         val node: XMindNode,
         val depth: Int,
         val branchColor: Int,
-        val dir: Int, // +1 right, -1 left, 0 root
+        val dir: Int,
         val textLayout: StaticLayout,
         val w: Float,
         val h: Float,
@@ -78,7 +72,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
     private var offY = 0f
     private var fitDone = false
 
-    // Gesture state
     private var gCx = 0f; private var gCy = 0f; private var gSpan = 0f; private var gCount = 0
     private var gStart = 0L; private var gMoved = 0f; private var gScaled = false; private var gPanStarted = false
     private var gStartX = 0f; private var gStartY = 0f
@@ -118,7 +111,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             0xFFEC4899.toInt(), 0xFF0EA5E9.toInt(), 0xFFD97706.toInt(), 0xFF6366F1.toInt(),
         )
 
-        /** Renders a complete XMindSheet into a standalone vector PDF page or Bitmap. */
         fun layoutSheet(sheet: XMindSheet, balanced: Boolean): Pair<NodeBox, RectF> {
             val all = ArrayList<NodeBox>()
             val root = computeTree(sheet.root, balanced, all)
@@ -153,6 +145,19 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                 outFile.parentFile?.mkdirs()
                 FileOutputStream(outFile).use { doc.writeTo(it) }
             } finally { doc.close() }
+        }
+
+        internal fun coverPreview(sheet: XMindSheet): Bitmap {
+            val (root, bounds) = layoutSheet(sheet, true)
+            val scale = min(400f / bounds.width(), 490f / bounds.height())
+            val bitmap = Bitmap.createBitmap(400, 490, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            canvas.translate(bitmap.width / 2f, bitmap.height / 2f)
+            canvas.scale(scale, scale)
+            canvas.translate(-bounds.centerX(), -bounds.centerY())
+            drawTree(canvas, root, false, emptySet(), null, null, false, DrawScratch())
+            return bitmap
         }
 
         fun exportSheetToPng(sheet: XMindSheet, balanced: Boolean, outFile: File) {
@@ -313,7 +318,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             val path = s.path
             val tmpRect = s.tmpRect
 
-            // Pass 1: Smooth cubic Bezier connectors
             fun drawEdges(parent: NodeBox) {
                 val px = when {
                     parent.depth == 0 -> parent.x + parent.w / 2f
@@ -325,7 +329,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     val cx = if (ch.dir > 0) ch.x else ch.x + ch.w
                     val cy = ch.y + ch.h / 2f
                     val startX = if (parent.depth == 0) (if (ch.dir > 0) parent.x + parent.w else parent.x) else px
-                    // A connector may cross the viewport with both nodes outside.
                     if (viewport != null && !RectF.intersects(ch.branchBounds, viewport) &&
                         (min(startX,cx) > viewport.right || max(startX,cx) < viewport.left ||
                             min(py,cy) > viewport.bottom || max(py,cy) < viewport.top)) continue
@@ -341,7 +344,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             }
             drawEdges(root)
 
-            // Pass 2: Nodes
             val cardBg = if (dark) 0xFF232730.toInt() else Color.WHITE
             val textNormal = if (dark) 0xFFEAEDF3.toInt() else 0xFF1F2430.toInt()
             val borderNormal = if (dark) 0xFF343A46.toInt() else 0xFFDCE2EC.toInt()
@@ -374,7 +376,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                             else -> cardBg
                         }
                         c.drawRoundRect(r, rad, rad, fillPaint)
-                        // Subtle colored accent bar on inner side
                         strokePaint.color = if (isHit) 0xFFF59E0B.toInt() else borderNormal
                         strokePaint.strokeWidth = if (isHit) 1.6f else 0.9f
                         c.drawRoundRect(r, rad, rad, strokePaint)
@@ -385,7 +386,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     }
                 }
 
-                // Crisp selection halo when selected in edit mode
                 if (isSel) {
                     tmpRect.set(r)
                     tmpRect.inset(-3.2f, -3.2f)
@@ -400,7 +400,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     c.drawRoundRect(tmpRect, rad + 1.8f, rad + 1.8f, strokePaint)
                 }
 
-                // Text
                 val padX = when (box.depth) { 0 -> 20f; 1 -> 14f; else -> 11f }
                 val padY = when (box.depth) { 0 -> 12f; 1 -> 8.5f; else -> 6.5f }
                 val tp = box.textLayout.paint
@@ -414,7 +413,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                 box.textLayout.draw(c)
                 c.restore()
 
-                // Labels
                 if (box.node.labels.isNotEmpty()) {
                     var lx = r.left + padX
                     val ly = r.bottom - 14f
@@ -440,7 +438,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     }
                 }
 
-                // Note indicator badge
                 if (box.node.note.isNotEmpty()) {
                     val nx = r.right - 11f
                     val ny = r.top + padY + 6.5f
@@ -451,7 +448,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
                     c.drawText("注", nx, ny + 3f, badgeText)
                 }
 
-                // Folded child count pill OR quick-collapse handle on selected expanded node
                 if (box.node.children.isNotEmpty() && box.depth >= 1) {
                     val cx = if (box.dir < 0) r.left - 11f else r.right + 11f
                     val cy = r.centerY()
@@ -480,7 +476,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
         }
     }
 
-    // ---------------------------------------------------------------- public API
 
     fun setSheet(s: XMindSheet, fit: Boolean = true) {
         sheet = s
@@ -594,6 +589,10 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (!fitDone && rootBox != null) fitToScreen()
+        else if (oldw > 0 && oldh > 0) {
+            offX += (w - oldw) / 2f
+            offY += (h - oldh) / 2f
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -606,12 +605,11 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
         canvas.translate(offX, offY)
         canvas.scale(scale, scale)
         viewport.set(-offX/scale, -offY/scale, (width-offX)/scale, (height-offY)/scale)
-        viewport.inset(-36f,-36f) // badges, selection halo and connection widths
+        viewport.inset(-36f,-36f)
         drawTree(canvas, root, dark, searchHitSet, searchHits.getOrNull(searchIndex), selectedNode, editable, drawScratch, viewport)
         canvas.restore()
     }
 
-    // ---------------------------------------------------------------- touch & zoom
 
     private fun hitNodeBoxAt(sx: Float, sy: Float, padX: Float = 8f, padY: Float = 6f): NodeBox? {
         val wx = (sx - offX) / scale
@@ -733,7 +731,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
         val wx = (sx - offX) / scale
         val wy = (sy - offY) / scale
 
-        // 1. Check fold / unfold badge hit first (for collapsed pills or selected node's collapse handle)
         for (b in allBoxes.asReversed()) {
             if (b.depth >= 1 && b.node.children.isNotEmpty() && (b.node.folded || (editable && b.node === selectedNode))) {
                 val r = b.rect
@@ -752,7 +749,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             }
         }
 
-        // 2. Check node body hit
         val padX = if (editable) 8f else 20f
         for (b in allBoxes.asReversed()) {
             val r = b.rect
@@ -794,7 +790,6 @@ class XMindView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = n
             }
         }
 
-        // 3. Tap on empty background -> clear selection (if editable) or double-tap to fit whole map
         if (editable && selectedNode != null) {
             selectedNode = null
             lastTappedNode = null

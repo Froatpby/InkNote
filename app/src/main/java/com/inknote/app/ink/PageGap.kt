@@ -4,7 +4,6 @@ import android.graphics.Matrix
 import android.graphics.RectF
 import com.inknote.app.model.*
 
-/** A cut moves whole objects only. A PDF's printed area never moves or resizes. */
 internal class PageGap(private val page: Page, x: Float, val y: Float) {
     val column = RectF(0f, 0f, page.width, page.height)
     val original = geometry(page.items, page.height)
@@ -46,7 +45,7 @@ internal class PageGap(private val page: Page, x: Float, val y: Float) {
         maxShift = if (pdf) (column.bottom - end).coerceAtLeast(0f) else Float.MAX_VALUE
     }
     private fun geometry(items: List<PageItem>, height: Float) = PageGeometryState(page.width, height,
-        page.marginLeft, page.marginTop, page.marginRight, page.marginBottom, page.template, page.bgColor, items)
+        page.marginLeft, page.marginTop, page.marginRight, page.marginBottom, PaperChoice(page), items)
 
     fun preview(delta: Float): PageGeometryState {
         shift = delta.coerceIn(minShift, maxShift)

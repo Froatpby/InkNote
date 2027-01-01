@@ -14,7 +14,6 @@ import com.inknote.app.model.StrokeKind
 import kotlin.math.PI
 import kotlin.math.sin
 
-/** Both the chart and the sample use the same force mapping as live ink. */
 internal class PenFeelPreview @JvmOverloads constructor(ctx: Context, private val sample: Boolean = false) : View(ctx) {
     private val d = resources.displayMetrics.density
     private val brand = Palette.current[R.color.brand]
@@ -47,8 +46,6 @@ internal class PenFeelPreview @JvmOverloads constructor(ctx: Context, private va
         if (span <= 0) return
         val fixed = !kind.pressureSensitive || !p.pressure
         if (sample) {
-            // Vary the simulated pressure across two sweeps. Keep the
-            // demonstration out of the practice page and its undo history.
             val h = minOf(28 * d, height * .18f)
             for (i in 0..80) {
                 val t = i / 80f
@@ -59,7 +56,13 @@ internal class PenFeelPreview @JvmOverloads constructor(ctx: Context, private va
             }
             val line = fixed && !p.tip.tapered
             val hl = kind == StrokeKind.HIGHLIGHTER
-            val w = (if (hl) 16f else 8f) * d
+            val w = when (kind) {
+                StrokeKind.HIGHLIGHTER -> 16f
+                StrokeKind.BRUSH -> 13f
+                StrokeKind.CHISEL -> 11f
+                StrokeKind.DASHED -> 3f
+                else -> 8f
+            } * d
             StrokeBuilder.build(kind, points, 81, w, line, path, tip = p.tip)
             PageRenderer.drawStrokePath(c, path, kind, if (hl) 0x90ffda42.toInt() else brand,
                 w, points[2], line, false)

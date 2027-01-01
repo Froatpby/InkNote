@@ -11,9 +11,10 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.*
 import android.widget.*
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.inknote.app.R
 
-/** Borderless commands for navigation rows. Keep the text visible beside ambiguous icons. */
 internal fun Context.command(label: String, icon: Int = 0, click: (View) -> Unit): TextView {
     val ctx = this
     return TextView(ctx).apply {
@@ -39,7 +40,6 @@ internal fun Context.command(label: String, icon: Int = 0, click: (View) -> Unit
     }
 }
 
-/** Menus share one renderer. An entry owns its callback and only exists in a valid context. */
 internal class ActionPanel(private val ctx: Context) {
     private fun dp(n: Int) = UiKit.dp(ctx, n.toFloat())
     private fun color(id: Int) = UiKit.color(ctx, id)
@@ -109,7 +109,13 @@ internal class ActionPanel(private val ctx: Context) {
         list.addView(row, MATCH_PARENT, WRAP_CONTENT)
     }
 
-    fun show(anchor: View): PopupWindow {
+    fun dismiss() = window.dismiss()
+
+    fun content(view: View) {
+        list.addView(view, MATCH_PARENT, WRAP_CONTENT)
+    }
+
+    fun show(anchor: View, avoid: Rect? = null, acceptsInput: Boolean = false, onDismiss: () -> Unit = {}): PopupWindow {
         val scroll = ScrollView(ctx).apply {
             background = UiKit.roundBg(color(R.color.bar), UiKit.dpF(ctx, 18f),
                 color(R.color.bar_line), maxOf(1, dp(1)))
@@ -130,7 +136,8 @@ internal class ActionPanel(private val ctx: Context) {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             isOutsideTouchable = true
             elevation = UiKit.dpF(ctx, 12f)
-            inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+            inputMethodMode = if (acceptsInput) PopupWindow.INPUT_METHOD_NEEDED else PopupWindow.INPUT_METHOD_NOT_NEEDED
+            if (acceptsInput) softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             val previous = (anchor as? TextView)?.textColors
             if (anchor is TextView) anchor.setTextColor(color(R.color.brand))
             val close = object : View.OnAttachStateChangeListener {
@@ -140,12 +147,51 @@ internal class ActionPanel(private val ctx: Context) {
             anchor.addOnAttachStateChangeListener(close)
             setOnDismissListener {
                 anchor.removeOnAttachStateChangeListener(close)
+                if (acceptsInput && avoid != null) ViewCompat.setOnApplyWindowInsetsListener(anchor, null)
                 if (anchor is TextView && previous != null) anchor.setTextColor(previous)
+                onDismiss()
             }
-            showAsDropDown(anchor, x - loc[0], dp(3))
+            if (avoid == null) showAsDropDown(anchor, x - loc[0], dp(3))
+            else {
+                val gap = dp(22)
+                val w = scroll.measuredWidth
+                val h = scroll.measuredHeight
+                val right = avoid.right + gap
+                val left = avoid.left - gap - w
+                val side = when {
+                    right + w <= frame.right - dp(8) -> right
+                    left >= frame.left + dp(8) -> left
+                    else -> null
+                }
+                val py = when {
+                    side != null -> avoid.centerY() - h / 2
+                    avoid.top - frame.top >= h + gap || avoid.top - frame.top > frame.bottom - avoid.bottom ->
+                        avoid.top - gap - h
+                    else -> frame.bottom - h - dp(12)
+                }.coerceIn(frame.top + dp(8), maxOf(frame.top + dp(8), frame.bottom - h - dp(8)))
+                val win = IntArray(2).also { anchor.getLocationInWindow(it) }
+                val px = (side ?: x) - loc[0] + win[0]
+                val top = py - loc[1] + win[1]
+                showAtLocation(anchor, Gravity.START or Gravity.TOP, px, top)
+                if (acceptsInput) avoidKeyboard(anchor, px, top, frame.top + dp(8) - loc[1] + win[1])
+            }
         }
         return window
     }
 }
 
 internal fun View.panel(items: ActionPanel.() -> Unit) = ActionPanel(context).apply(items).show(this)
+
+internal fun PopupWindow.avoidKeyboard(anchor: View, x: Int, top: Int, minTop: Int) {
+    val gap = UiKit.dp(anchor.context, 8f)
+    val h = height
+    ViewCompat.setOnApplyWindowInsetsListener(anchor) { view, insets ->
+        val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        val bottom = view.rootView.height - ime - gap
+        val available = if (ime > 0) (bottom - minTop).coerceAtLeast(1) else h
+        val newTop = if (ime > 0) minOf(top, bottom - h).coerceAtLeast(minTop) else top
+        if (isShowing) update(x, newTop, width, minOf(h, available))
+        insets
+    }
+    ViewCompat.requestApplyInsets(anchor)
+}

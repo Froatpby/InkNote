@@ -14,6 +14,43 @@ import kotlin.random.Random
 
 object PageRenderer {
 
+    private class Chisel {
+        private val nib = Matrix()
+        private val inverse = Matrix()
+        private val local = Path()
+        private val bounds = RectF()
+        private var ratio = 0f
+
+        fun draw(c: Canvas, path: Path, pen: Paint, width: Float, minimum: Float, line: Boolean) {
+            val thin = maxOf(width * .24f, minimum)
+            val angle = -30f
+            c.save()
+            try {
+                if (line) {
+                    val scale = thin / width
+                    if (ratio != scale) {
+                        nib.setScale(1f, scale)
+                        nib.postRotate(angle)
+                        nib.invert(inverse)
+                        ratio = scale
+                    }
+                    path.transform(inverse, local)
+                    c.concat(nib)
+                    c.drawPath(local, pen)
+                } else {
+                    @Suppress("DEPRECATION")
+                    path.computeBounds(bounds, true)
+                    val x = bounds.centerX()
+                    val y = bounds.centerY()
+                    c.rotate(angle, x, y)
+                    c.drawOval(x - width * .5f, y - thin * .5f, x + width * .5f, y + thin * .5f, pen)
+                }
+            } finally {
+                c.restore()
+            }
+        }
+    }
+
     private val pencilAlphaBitmap: Bitmap by lazy {
         val size = 96
         val rnd = Random(7)
@@ -30,13 +67,30 @@ object PageRenderer {
     }
 
     private class Paints {
+        val chisel by lazy { Chisel() }
+        private val dashedInk by lazy {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+        }
+
+        fun dashed(width: Float, color: Int): Paint {
+            val pen = dashedInk
+            if (pen.strokeWidth != width) {
+                pen.strokeWidth = width
+                val unit = maxOf(1.25f, width)
+                pen.pathEffect = DashPathEffect(floatArrayOf(3.2f * unit, 2.5f * unit), 0f)
+            }
+            pen.color = color
+            return pen
+        }
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        // Paint setters cross into native code. Consecutive strokes often
-        // share every attribute, especially on a page of handwritten notes.
         private var inkStyle: Paint.Style? = null
         private var inkWidth = Float.NaN
         private var inkColor = Color.BLACK
@@ -80,8 +134,6 @@ object PageRenderer {
     private val tlPaints = ThreadLocal.withInitial { Paints() }
     private fun paints(): Paints = tlPaints.get()!!
 
-    // Leave coverage on both pixel rows even when a horizontal line falls
-    // exactly on their boundary. This is a screen-only minimum in page units.
     private const val MIN_SCREEN_PX = 1.4f
     internal fun minimumScreenWidth(scale: Float) = if (scale > 0f) MIN_SCREEN_PX / scale else 0f
 
@@ -102,7 +154,15 @@ object PageRenderer {
             onImageReady = onImageReady, minInkWidth = minInkWidth)
     }
 
-    /** Draws tiled infinite background & visible items within [vis] (world coords). */
+    internal fun visibleContentBounds(page: Page, cacheText: Boolean = true): RectF {
+        val bounds = RectF()
+        for (item in page.visibleItems()) {
+            if (item is TextItem && item.cachedLayout == null) layoutText(item, useCache = cacheText)
+            bounds.union(item.bounds)
+        }
+        return bounds
+    }
+
     fun drawInfiniteRegion(
         c: Canvas, page: Page, vis: RectF, dir: File?,
         exclude: Set<PageItem>? = null, forExport: Boolean = false,
@@ -111,7 +171,8 @@ object PageRenderer {
         minInkWidth: Float = 0f,
         useIndex: Boolean = true,
     ) {
-        drawInfiniteBackground(c, page, vis, if (forExport) page.bgColor else paper)
+        val scale = if (!forExport && minInkWidth > 0f) MIN_SCREEN_PX / minInkWidth else 1f
+        drawInfiniteBackground(c, page, vis, if (forExport) page.bgColor else paper, screenScale = scale)
         drawInfiniteItems(c, page, vis, dir, exclude, forExport, onImageReady, minInkWidth, useIndex)
     }
 
@@ -124,42 +185,113 @@ object PageRenderer {
         val dark = isDark(page.bgColor)
         val items = if (useIndex && !forExport) page.candidates(vis) else page.items
         for (it in items) {
-            if (exclude != null && it in exclude || !page.isVisible(it)) continue
             if (it is TextItem && it.cachedLayout == null) {
-                // The bottom is unknown until text wraps, but the other three
-                // edges already exclude most off-screen paragraphs.
                 if (it.y >= vis.bottom || it.x >= vis.right || it.x + it.boxWidth <= vis.left) continue
+                if (exclude?.contains(it) == true || !page.isVisible(it)) continue
                 val layout = layoutText(it, useCache = !forExport)
                 if (it.y + layout.height > vis.top) drawLayout(c, it, layout)
                 continue
             }
             if (!RectF.intersects(it.bounds, vis)) continue
+            if (exclude?.contains(it) == true || !page.isVisible(it)) continue
             drawItem(c, it, dir, forExport, dark, onImageReady, minInkWidth)
         }
     }
 
-    fun drawInfiniteBackground(c: Canvas, page: Page, vis: RectF, paper: Int = page.bgColor) {
+    private fun drawPractice(c: Canvas, page: Page, p: Paints, bounds: RectF, span: Float) {
+        val english = page.template == Template.ENGLISH
+        var step = (if (english) 64f else 52f) * page.paperStyle.scale
+        if (!span.isFinite() || !c.getClipBounds(p.clip)) return
+        if (page.isInfinite) while (span / step > 120f) step *= 2f
+        val l = maxOf(bounds.left, p.clip.left.toFloat())
+        val r = minOf(bounds.right, p.clip.right.toFloat())
+        val t = maxOf(bounds.top, p.clip.top.toFloat())
+        val b = minOf(bounds.bottom, p.clip.bottom.toFloat())
+        if (r <= l || b <= t) return
+        val x0 = kotlin.math.floor(l / step) * step
+        val y0 = kotlin.math.floor(t / step) * step
+        val cols = ((r - x0) / step).toInt().coerceIn(0, 2048) + 1
+        val rows = ((b - y0) / step).toInt().coerceIn(0, 2048) + 1
+        val points = p.dotPts
+        var n = 0
+        fun flush() {
+            if (n > 0) c.drawLines(points, 0, n, p.linePaint)
+            n = 0
+        }
+        fun line(x: Float, y: Float, endX: Float, endY: Float) {
+            if (n + 4 > points.size) flush()
+            points[n++] = x
+            points[n++] = y
+            points[n++] = endX
+            points[n++] = endY
+        }
+        c.save()
+        c.clipRect(bounds)
+        val original = p.linePaint.color
+        if (english) {
+            repeat(rows) {
+                val y = y0 + it * step + step * .2f
+                for (k in 0..3) if (k != 2) line(l, y + k * step * .2f, r, y + k * step * .2f)
+            }
+            flush()
+            p.linePaint.color = page.paperStyle.tint(if (isDark(page.bgColor)) 0x70FFAAA0 else 0xffdc9696.toInt())
+            repeat(rows) {
+                val y = y0 + (it + .6f) * step
+                line(l, y, r, y)
+            }
+        } else {
+            fun grid(offset: Float) {
+                repeat(cols) {
+                    val x = x0 + it * step + offset
+                    line(x, t, x, b)
+                }
+                repeat(rows) {
+                    val y = y0 + it * step + offset
+                    line(l, y, r, y)
+                }
+            }
+            grid(0f)
+            flush()
+            p.linePaint.alpha = Color.alpha(original) * 55 / 100
+            grid(step / 2f)
+            if (page.template == Template.MI) {
+                val dy = rows * step
+                for (i in -rows..cols) {
+                    val x = x0 + i * step
+                    line(x, y0, x + dy, y0 + dy)
+                    line(x, y0 + dy, x + dy, y0)
+                }
+            }
+        }
+        flush()
+        p.linePaint.color = original
+        c.restore()
+    }
+
+    fun drawInfiniteBackground(c: Canvas, page: Page, vis: RectF, paper: Int = page.bgColor,
+                               patternWidth: Float = vis.width(), patternHeight: Float = vis.height(),
+                               screenScale: Float = 1f) {
         val p = paints()
         p.fillPaint.shader = null
         p.fillPaint.colorFilter = null
         p.fillPaint.color = paper
         c.drawRect(vis, p.fillPaint)
         val dark = isDark(page.bgColor)
-        val lineColor = if (dark) 0x35FFFFFF else 0xFFCFD8E6.toInt()
+        val style = page.paperStyle
+        val lineColor = style.tint(if (dark) 0x35FFFFFF else 0xFFCFD8E6.toInt())
         p.linePaint.color = lineColor
-        p.linePaint.strokeWidth = 0.65f
-        val vw = vis.width().coerceAtLeast(1f)
-        val vh = vis.height().coerceAtLeast(1f)
+        p.linePaint.strokeWidth = maxOf(0.65f, 0.42f / screenScale)
+        val vw = patternWidth.coerceAtLeast(1f)
+        val vh = patternHeight.coerceAtLeast(1f)
         if (!vw.isFinite() || !vh.isFinite()) return
-        // Limit the number of iterations even where a world coordinate is
-        // so large that adding one grid spacing to a Float no longer moves it.
         fun count(start: Float, end: Float, step: Float) =
             ((end - start) / step).toInt().coerceIn(0, 256) + 1
         when (page.template) {
             Template.BLANK -> {}
+            Template.TIAN, Template.MI, Template.ENGLISH -> drawPractice(c, page, p, vis, maxOf(vw, vh))
             Template.LINED, Template.CORNELL, Template.MUSIC, Template.GRID -> {
                 val grid = page.template == Template.GRID
-                var sp = if (grid) 22f else 26f
+                var sp = (if (grid) 22f else 26f) * style.scale
                 if (grid) while (maxOf(vw,vh) / sp > 180f) sp *= 2f
                 else while (vh / sp > 220f) sp *= 2f
                 val x0 = kotlin.math.floor(vis.left / sp) * sp
@@ -183,10 +315,10 @@ object PageRenderer {
                 c.drawLines(lines, 0, size, p.linePaint)
             }
             Template.DOTTED -> {
-                var sp = 22f
+                var sp = 22f * style.scale
                 while ((vw / sp) * (vh / sp) > 2600f || maxOf(vw,vh) / sp > 250f) sp *= 2f
-                p.dotPaint.color = if (dark) 0x55FFFFFF else 0xFFAAB5C6.toInt()
-                p.dotPaint.strokeWidth = 1.9f * (sp / 22f).coerceAtMost(2.2f)
+                p.dotPaint.color = style.tint(if (dark) 0x55FFFFFF else 0xFFAAB5C6.toInt())
+                p.dotPaint.strokeWidth = maxOf(1.9f * (sp / 22f).coerceAtMost(2.2f), 1.1f / screenScale)
                 val x0 = kotlin.math.floor(vis.left / sp) * sp
                 val y0 = kotlin.math.floor(vis.top / sp) * sp
                 val cols = count(x0, vis.right, sp)
@@ -220,7 +352,6 @@ object PageRenderer {
                 page.width - page.marginRight,
                 page.height - page.marginBottom,
             )
-            // White backing underneath PDF content so PDF stays bright even if margin paper is cream/dark
             p.fillPaint.color = Color.WHITE
             c.drawRect(pdfRect, p.fillPaint)
             if (pdfBitmap != null && !pdfBitmap.isRecycled) {
@@ -234,18 +365,20 @@ object PageRenderer {
         }
     }
 
-    fun drawTemplate(c: Canvas, page: Page) {
+    fun drawTemplate(c: Canvas, page: Page, minStroke: Float = 0f) {
         val p = paints()
         val w = page.width; val h = page.height
         val dark = isDark(page.bgColor)
-        val lineColor = if (dark) 0x40FFFFFF else 0xFFCBD5E1.toInt()
-        val accent = if (dark) 0x55FF8A80 else 0x88E57373.toInt()
+        val style = page.paperStyle
+        val lineColor = style.tint(if (dark) 0x40FFFFFF else 0xFFCBD5E1.toInt())
+        val accent = style.tint(if (dark) 0x55FF8A80 else 0x88E57373.toInt())
         p.linePaint.color = lineColor
-        p.linePaint.strokeWidth = 0.6f
+        p.linePaint.strokeWidth = maxOf(.6f, minStroke)
         when (page.template) {
             Template.BLANK -> {}
+            Template.TIAN, Template.MI, Template.ENGLISH -> drawPractice(c, page, p, RectF(0f, 0f, w, h), maxOf(w, h))
             Template.LINED -> {
-                val sp = 26f
+                val sp = 26f * style.scale
                 var y = 72f
                 while (y < h - 20f) { c.drawLine(0f, y, w, y, p.linePaint); y += sp }
                 if (page.pdfIndex < 0) {
@@ -254,14 +387,14 @@ object PageRenderer {
                 }
             }
             Template.GRID -> {
-                val sp = 20f
+                val sp = 20f * style.scale
                 var x = (w % sp) / 2f
                 while (x <= w) { c.drawLine(x, 0f, x, h, p.linePaint); x += sp }
                 var y = (h % sp) / 2f
                 while (y <= h) { c.drawLine(0f, y, w, y, p.linePaint); y += sp }
             }
             Template.DOTTED -> {
-                val sp = 20f
+                val sp = 20f * style.scale
                 if (!c.getClipBounds(p.clip)) return
                 val x0 = (w % sp) / 2f
                 val y0 = (h % sp) / 2f
@@ -269,8 +402,8 @@ object PageRenderer {
                 val right = kotlin.math.floor((minOf(w,p.clip.right + 1f) - x0)/sp).toInt()
                 val top = kotlin.math.ceil((p.clip.top - 1f - y0)/sp).toInt().coerceAtLeast(0)
                 val bottom = kotlin.math.floor((minOf(h,p.clip.bottom + 1f) - y0)/sp).toInt()
-                p.dotPaint.color = if (dark) 0x66FFFFFF else 0xFFAEB8C6.toInt()
-                p.dotPaint.strokeWidth = 1.8f
+                p.dotPaint.color = style.tint(if (dark) 0x66FFFFFF else 0xFFAEB8C6.toInt())
+                p.dotPaint.strokeWidth = maxOf(1.8f, minStroke * 1.6f)
                 var n = 0
                 for (row in top..bottom) for (col in left..right) {
                     if (n == p.dotPts.size) {
@@ -284,19 +417,19 @@ object PageRenderer {
             }
             Template.CORNELL -> {
                 val header = 80f; val cue = w * 0.28f; val summary = h * 0.2f
-                val sp = 26f
+                val sp = 26f * style.scale
                 var y = header + sp
                 while (y < h - summary) { c.drawLine(cue, y, w, y, p.linePaint); y += sp }
-                p.linePaint.strokeWidth = 1.2f
-                p.linePaint.color = if (dark) 0x66FFFFFF else 0xFF94A3B8.toInt()
+                p.linePaint.strokeWidth = maxOf(1.2f, minStroke)
+                p.linePaint.color = style.tint(if (dark) 0x66FFFFFF else 0xFF94A3B8.toInt())
                 c.drawLine(0f, header, w, header, p.linePaint)
                 c.drawLine(cue, header, cue, h - summary, p.linePaint)
                 c.drawLine(0f, h - summary, w, h - summary, p.linePaint)
             }
             Template.MUSIC -> {
-                val gap = 7f; val staffGap = 44f
+                val gap = 7f * style.scale; val staffGap = 44f * style.scale
                 var top = 60f
-                p.linePaint.strokeWidth = 0.7f
+                p.linePaint.strokeWidth = maxOf(.7f, minStroke)
                 while (top + gap * 4 < h - 40f) {
                     for (k in 0 until 5) { val y = top + k * gap; c.drawLine(36f, y, w - 36f, y, p.linePaint) }
                     top += gap * 4 + staffGap
@@ -348,7 +481,6 @@ object PageRenderer {
         if (!revealed) {
             p.fillPaint.color = (color or 0xFF000000.toInt())
             c.drawRoundRect(rect, radius, radius, p.fillPaint)
-            // Subtle diagonal study-tape pattern
             c.save()
             c.clipRect(rect)
             p.linePaint.color = 0x33FFFFFF
@@ -389,20 +521,26 @@ object PageRenderer {
                        minInkWidth: Float = 0f, dot: Boolean = false) {
         var style = if (centerline) Paint.Style.STROKE else Paint.Style.FILL
         var strokeWidth = 0f
-        // Outlines incorporate the screen minimum in their geometry. For
-        // centerlines and single dots it belongs only to the paint.
+        val floor = if (forExport || kind == StrokeKind.HIGHLIGHTER) 0f else minInkWidth
+        if (kind == StrokeKind.CHISEL && width > floor) {
+            val p = paints()
+            val pen = p.ink(style, width, color, BlendMode.SRC_OVER, false)
+            p.chisel.draw(c, path, pen, width, floor, centerline)
+            return
+        }
         if (centerline || dot) {
             val diameter = StrokeBuilder.radius(kind, width, pressure) * 2f
-            val floor = if (forExport || kind == StrokeKind.HIGHLIGHTER) 0f else minInkWidth
             if (centerline) strokeWidth = maxOf(diameter, floor)
             else if (diameter < floor) {
                 style = Paint.Style.FILL_AND_STROKE
                 strokeWidth = floor - diameter
             }
         }
+        if (centerline && kind == StrokeKind.DASHED) {
+            c.drawPath(path, paints().dashed(strokeWidth, color))
+            return
+        }
         val blend = if (kind == StrokeKind.HIGHLIGHTER && !darkPaper) BlendMode.MULTIPLY else BlendMode.SRC_OVER
-        // Preserve pencil grain at larger sizes. Subpixel lines and exports
-        // use the same uniform alpha even after a switch from textured ink.
         val pencil = kind == StrokeKind.PENCIL
         val texture = pencil && !forExport && width >= minInkWidth * 1.5f
         val tint = if (pencil && !texture)
@@ -460,10 +598,8 @@ object ImageCache {
     private val pending = HashMap<String, LinkedHashSet<() -> Unit>>()
     private var cacheGen = 0
 
-    // Paint a moved image immediately under its new path without decoding it
-    // again. Retain the size key to keep thumbnails out of exports.
     internal fun reusePreview(source: File, destination: File) = synchronized(pending) {
-        for (prefix in arrayOf("", "1024:", "512:", "256:")) {
+        for (prefix in arrayOf("", "1024:", "512:", "256:", "128:", "64:")) {
             val bitmap = cache.get(prefix + source.absolutePath) ?: continue
             if (!bitmap.isRecycled) {
                 cache.put(prefix + destination.absolutePath, bitmap)
@@ -478,22 +614,26 @@ object ImageCache {
         pending.clear()
     }
 
-    fun get(f: File): Bitmap? {
-        val key = f.absolutePath
+    fun get(f: File): Bitmap? = load(f, 2048)
+
+    internal fun thumbnail(f: File): Bitmap? = load(f, 128)
+
+    private fun load(f: File, target: Int): Bitmap? {
+        val key = if (target == 2048) f.absolutePath else "$target:${f.absolutePath}"
         val gen = synchronized(pending) {
             cache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
             cacheGen
         }
-        val bmp = decodeBounded(f) ?: return null
+        val bmp = decodeBounded(f, target) ?: return null
         synchronized(pending) { if (gen == cacheGen) cache.put(key, bmp) }
         return bmp
     }
 
-    // Quantize screen sizes to avoid a new decoder job on every zoom step.
-    // Full-size exports always use the unqualified file key.
     internal fun getOrRequest(f: File, edge: Float, onReady: () -> Unit): Bitmap? {
         val target = when {
             edge <= 0f -> 2048
+            edge <= 64f -> 64
+            edge <= 128f -> 128
             edge <= 256f -> 256
             edge <= 512f -> 512
             edge <= 1024f -> 1024
@@ -504,11 +644,11 @@ object ImageCache {
         var previous: Bitmap? = null
         val gen = synchronized(pending) {
             cache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
-            // Keep a cached image on screen while the higher resolution loads.
             var size = 2048
-            while (size >= 256) {
+            while (size >= 64) {
                 if (size != target) {
                     previous = cache.get(keyFor(size))?.takeUnless { it.isRecycled }
+                    if (size > target && previous != null) return previous
                     if (previous != null) break
                 }
                 size /= 2

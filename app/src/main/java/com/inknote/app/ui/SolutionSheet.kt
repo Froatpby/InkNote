@@ -13,14 +13,13 @@ import com.inknote.app.ink.*
 import com.inknote.app.model.*
 import java.io.File
 
-/** The answer belongs to this exact workbook page, independently of the exercise ink.
- * All pictures are ordinary notebook attachments and travel with backups and versions. */
 internal object SolutionSheet {
     const val LAYER="wrongSolution"
 
     fun drawing(sheet:Page):Page = Page(template=Template.BLANK).apply {
         for(item in sheet.items) if(item.layer==LAYER)
             items.add(item.transformed(Matrix()).apply { layer="base" })
+        height=maxOf(height,(items.maxOfOrNull { it.bounds.bottom } ?: 0f)+36f)
     }
 
     fun preview(sheet:Page,dir:File):Bitmap? {
@@ -38,8 +37,6 @@ internal object SolutionSheet {
         return Exporter.renderCroppedRegion(drawing,rect,dir,null)
     }
 
-    // Card backs move with the question metadata. Keep only vector content and
-    // excerpt identifiers there, never the source bitmaps or full notebook.
     private const val BACK="backPage"
     fun hasBack(card:Study.Card)=card.data.optString(BACK).isNotEmpty()
     private fun loadBack(card:Study.Card,dir:File):Page {
@@ -127,7 +124,7 @@ internal object SolutionSheet {
                 return@prepare
             }
             val number=book.pages.indexOf(sheet)+1
-            present(a,"第 $number 题 · 解析",text,original,stage) { page,done ->
+            present(a,"第 $number 题 · 解析",text,original,stage,origin=origin,question=sheet) { page,done ->
                 a.prepare("正在保存解析…",{
                     for(item in page.items.filterIsInstance<ImageItem>()) {
                         val target=File(dir,item.fileName)
@@ -142,7 +139,8 @@ internal object SolutionSheet {
         }
     }
 
-    private fun present(a:Activity,title:String,explanation:String,page:Page,dir:File,cardBack:Boolean=false,
+    private fun present(a:Activity,title:String,explanation:String,page:Page,dir:File,cardBack:Boolean=false,origin:String?=null,
+                        question:Page?=null,
                         save:(Page,()->Unit)->Unit) {
         val cv=InkCanvasView(a).apply {
             overlay=OverlayView(a)
@@ -154,6 +152,8 @@ internal object SolutionSheet {
         val header=a.row()
         header.addView(TextView(a).apply {
             this.text=title
+            maxLines=1
+            ellipsize=android.text.TextUtils.TruncateAt.END
             textSize=18f
             paint.isFakeBoldText=true
             setTextColor(UiKit.color(a,R.color.icon))
@@ -193,9 +193,9 @@ internal object SolutionSheet {
         fun select(tool:Tool) {
             cv.tool=tool
             for((kind,button) in buttons) {
-                button.isSelected=tool==kind
-                button.setTextColor(UiKit.color(a,if(tool==kind) R.color.bar else R.color.icon))
-                button.background=UiKit.rippleRound(a,UiKit.color(a,if(tool==kind) R.color.brand else R.color.bar),12f)
+                button.isSelected=tool.sheetButton==kind
+                button.setTextColor(UiKit.color(a,if(button.isSelected) R.color.bar else R.color.icon))
+                button.background=UiKit.rippleRound(a,UiKit.color(a,if(button.isSelected) R.color.brand else R.color.bar),12f)
             }
         }
         fun edit(on:Boolean) {
@@ -206,7 +206,38 @@ internal object SolutionSheet {
             action.paint.isFakeBoldText=true
             track.visibility=if(on) View.VISIBLE else View.GONE
             select(if(on) Tool.PEN else Tool.HAND)
-            tip.text=if(on) "可手写、点文字输入，或从摘录插入图片。用套索可移动和缩放。" else "解析已与本题关联，返回练习后自动隐藏。"
+            tip.text=when {
+                !on -> "点「从文件摘录」追加解析，返回练习后解析自动隐藏。"
+                cardBack -> "可手写、点文字输入，或从已有摘录插入图片。"
+                else -> "点「从文件摘录」框选答案，可用套索移动或缩放，完成后点「保存解析」。"
+            }
+        }
+        if(!cardBack) {
+            val actions=StudyCapture.solutionActions(a,origin) { image ->
+                if(!dialog.isShowing) { image.recycle();return@solutionActions }
+                val w=image.width
+                val h=image.height
+                a.prepare("正在插入解析…",{
+                    val file=File(dir,"solution_"+newId()+".png")
+                    try {
+                        file.outputStream().use { Exporter.writePng(image,it) }
+                        checkNotNull(ImageCache.get(file)) { "无法读取解析图片，请重新摘录" }
+                        file.name
+                    } finally { image.recycle() }
+                }) { name ->
+                    if(dialog.isShowing) {
+                        if(!editing) edit(true)
+                        if(!cv.appendSheetImage(name,w,h)) a.notice("插入失败，请重新选择解析")
+                    }
+                }
+            }
+            if(question!=null) actions.addView(a.pill("查看原文") { ReviewSource.question(a,question) },0)
+            content.addView(actions,1)
+            val taps=GestureDetector(a,object:GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e:MotionEvent)=true
+                override fun onDoubleTap(e:MotionEvent):Boolean { cv.zoomToFit(); return true }
+            })
+            cv.setOnTouchListener { _,event -> if(!editing) taps.onTouchEvent(event);false }
         }
         tools.addView(a.pill("从摘录插入") {
             a.prepare("正在读取摘录…",{ Study.scan(Study.Kind.WRONG,pickingAnswer=true).excerpts }) { clips ->
@@ -221,13 +252,15 @@ internal object SolutionSheet {
                         } finally { bitmap.recycle() }
                     }) { (name,w,h) ->
                         val ref=if(cardBack) org.json.JSONObject().put("clip",clip.item).put("book",clip.book).toString() else ""
-                        if(dialog.isShowing) cv.insertImage(name,w,h,ref)
+                        if(dialog.isShowing) {
+                            if(cardBack) cv.insertImage(name,w,h,ref) else cv.appendSheetImage(name,w,h)
+                        }
                     }
                 }
             }
         })
         for((tool,label) in listOf(Tool.PEN to "手写",Tool.TEXT to "文字",Tool.ERASER to "橡皮",Tool.LASSO to "套索"))
-            buttons[tool]=a.pill(label) { select(tool) }.also(tools::addView)
+            buttons[tool]=a.sheetToolButton(tool,label,::select).also(tools::addView)
         tools.addView(a.pill("撤销") { cv.undoAction() })
         tools.addView(a.pill("重做") { cv.redoAction() })
         tools.addView(a.pill("删除选中") { cv.deleteSelection() })

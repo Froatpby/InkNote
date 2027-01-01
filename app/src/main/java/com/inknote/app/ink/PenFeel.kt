@@ -7,17 +7,16 @@ import org.json.JSONObject
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/** An immutable input profile. A down event captures it for the whole stroke. */
 internal data class PenFeel(
     val kind: StrokeKind,
     val pressure: Boolean = true,
     val sensitivity: Int = 50,
     val light: Int = naturalLight(kind),
     val heavy: Int = 100,
-    val tip: StrokeTip = StrokeTip.AUTO,
-    val penSmooth: Int = 0,
+    val tip: StrokeTip = if (kind == StrokeKind.BRUSH) StrokeTip(58, 95) else StrokeTip.AUTO,
+    val penSmooth: Int = if (kind == StrokeKind.BRUSH) 36 else 28,
     val touchSmooth: Int = 50,
-    val speed: Int = 0,
+    val speed: Int = if (kind == StrokeKind.BRUSH) 72 else 0,
 ) {
     private val exponent = 2.5f.pow((50 - sensitivity) / 50f)
     private val low = if (light == naturalLight(kind)) MIN_FORCE else forceForWidth(light)
@@ -34,8 +33,6 @@ internal data class PenFeel(
         return low + (high - low) * t.pow(exponent)
     }
 
-    // Use screen dp per ms. Finger contact area and document zoom are unrelated
-    // to writing force. Ease short sampling intervals to avoid alternating widths.
     fun touchForce(previous: Float, dp: Float, ms: Long): Float {
         if (ms <= 0L) return previous
         val velocity = dp / ms
@@ -66,8 +63,6 @@ internal data class PenFeel(
         private val keys = StrokeKind.entries.map { "penFeel.${it.name}" }
         private val cache = arrayOfNulls<Pair<String, PenFeel>>(keys.size)
 
-        // The editor, second pane, practice sheets and scratch pad share the
-        // same preferences. Only decode when the saved value changes.
         fun load(kind: StrokeKind): PenFeel {
             val raw = Prefs.getString(keys[kind.ordinal], "")
             cache[kind.ordinal]?.let { if (it.first == raw) return it.second }
@@ -80,15 +75,17 @@ internal data class PenFeel(
             if (raw.isEmpty()) return PenFeel(kind)
             val json = runCatching { JSONObject(raw) }.getOrNull() ?: return PenFeel(kind)
             fun level(key: String, fallback: Int) = json.optInt(key, fallback).coerceIn(0, 100)
-            val basic = PenFeel(kind, penSmooth = level("penSmooth", 0), touchSmooth = level("touchSmooth", 50))
+            val defaults = PenFeel(kind)
+            val basic = defaults.copy(penSmooth = level("penSmooth", defaults.penSmooth),
+                touchSmooth = level("touchSmooth", defaults.touchSmooth))
             if (!kind.pressureSensitive) return basic
             val light = level("light", naturalLight(kind)).coerceIn(minimum(kind), 99)
             return basic.copy(
                 pressure = json.optBoolean("pressure", true),
                 sensitivity = level("sensitivity", 50),
                 light = light, heavy = level("heavy", 100).coerceAtLeast(light + 1),
-                tip = StrokeTip(json.optInt("start", -1).coerceIn(-1, 100), json.optInt("end", -1).coerceIn(-1, 100)),
-                speed = level("speed", 0),
+                tip = StrokeTip(json.optInt("start", defaults.tip.start).coerceIn(-1, 100), json.optInt("end", defaults.tip.end).coerceIn(-1, 100)),
+                speed = level("speed", defaults.speed),
             )
         }
 

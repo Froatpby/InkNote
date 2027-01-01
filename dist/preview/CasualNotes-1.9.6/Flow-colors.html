@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CasualNotes · 流墨配色</title>
+<style>
+*{box-sizing:border-box}body{--bg:#f3f5f6;--panel:#fff;--text:#15252e;--sub:#62737d;--line:#e6eaed;--edge:#dbe3e8;--accent:#006f68;margin:0;color:var(--text);background:var(--bg);font-family:"Segoe UI","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+body.dark{--bg:#11161d;--panel:#1b222c;--text:#f4f7ff;--sub:#b3bfce;--line:#2b3541;--edge:#344150;--accent:#86edd4;color-scheme:dark}
+main{max-width:1120px;margin:auto;padding:26px 32px}
+header,nav,h1,.swatch,.row,footer{display:flex;align-items:center}
+header,footer{justify-content:space-between;gap:18px;flex-wrap:wrap}
+header{padding:0 10px 23px}
+h1{margin:0;gap:18px;line-height:1;font-weight:650;font-size:29px;letter-spacing:-1px}
+h1 small{font-weight:500;letter-spacing:1px;color:var(--sub);font-size:17px;border-left:1px solid var(--edge);padding:2px 0 2px 18px}
+nav{gap:12px}nav div{display:flex;background:var(--panel);border:1px solid var(--line);padding:3px;border-radius:13px}button,a{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent;text-decoration:none}button:focus-visible,a:focus-visible{outline:3px solid #45bba8;outline-offset:2px}nav button{padding:6px 14px;font-size:14px;color:var(--sub);border-radius:10px}
+nav button[aria-pressed=true],a{background:var(--text);color:var(--panel)}
+section{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:var(--panel);border-radius:26px;border:1px solid var(--line);padding:8px 10px}
+.swatch{flex-direction:column;padding:26px 4px;gap:16px;position:relative;justify-content:center;border-radius:18px}
+.swatch+.swatch:not(:nth-child(4n+1)):before{content:"";position:absolute;left:0;height:68%;width:1px;background:var(--line)}
+.swatch:nth-child(n+5):after{content:"";position:absolute;top:0;height:1px;width:84%;background:var(--line)}
+.swatch:hover{background:var(--bg)}
+svg{display:block;width:136px;height:auto;aspect-ratio:1;filter:drop-shadow(0px 4px 5px #14263b12)}
+.compact section svg{width:48px}
+section span{display:flex;align-items:center;justify-content:center;gap:11px;font-size:18px;font-weight:600;line-height:24px}
+i{font:600 15px/1.2 Consolas,monospace;color:var(--sub);letter-spacing:.3px}
+footer{padding:16px 6px 6px;color:var(--sub);font-size:14px}
+dialog{padding:0;width:min(440px,92vw);border:1px solid var(--edge);color:var(--text);background:var(--panel);border-radius:28px;box-shadow:0 18px 54px #0f223a33;text-align:center}
+dialog::backdrop{background:#0d162862;backdrop-filter:blur(5px)}
+.close{position:absolute;right:16px;top:16px;font:24px/36px Arial;width:36px;border-radius:50%;background:var(--bg);color:var(--sub)}
+h2{margin:28px 0 18px;font-size:21px}
+#big{display:grid;place-items:center}#big svg{width:180px}
+.row{justify-content:center;gap:22px;margin:22px 0;min-height:48px}
+#sml svg{width:46px}
+#hex{display:flex;justify-content:center;flex-wrap:wrap;gap:12px;color:var(--sub);font:14px Consolas,monospace}
+#hex span{display:inline-flex;align-items:center;gap:6px}
+#hex b{display:inline-block;width:15px;height:15px;border-radius:50%;border:1px solid #8883}
+#ctrl{margin:24px 0 28px;gap:12px}#ctrl button,#ctrl a{padding:10px 15px;line-height:1.4;font-size:15px;border-radius:13px}#ctrl button{background:var(--bg)}
+#count{display:none;color:var(--sub);font-size:16px}body.board header{height:62px}
+.board #count{display:inline}.board nav,.board footer{display:none}
+@media(max-width:840px){main{padding:20px 14px}header{justify-content:center;gap:16px}section{grid-template-columns:repeat(3,1fr)}section .swatch:before,section .swatch:after{display:none}svg{width:min(120px,20vw)}.swatch{padding:18px 2px;gap:12px}section span{font-size:16px;gap:6px}}
+@media(max-width:560px){section{grid-template-columns:repeat(2,1fr);padding:6px}h1{font-size:25px}h1 small{font-size:15px}header{padding:0 0 16px}nav{gap:6px;flex-wrap:wrap;justify-content:center}nav button{font-size:13px;padding:7px 9px}svg{width:min(104px,27vw)}footer{font-size:13px;gap:6px}}
+</style>
+<main>
+<header><h1>CasualNotes <small>流墨配色</small></h1><div id="count">A01 为原版</div>
+<nav aria-label="预览方式">
+<div><button data-mode="round">圆角</button><button data-mode="circle">圆形</button></div>
+<button id="size" aria-pressed="false">桌面尺寸</button><button id="theme" aria-pressed="false">深色背景</button>
+</nav></header>
+<section aria-label="配色方案"></section>
+<footer><span>点图标可放大、查看底色和保存矢量图。</span><span>A01 为原版</span></footer>
+</main>
+<dialog aria-labelledby="heading">
+<button aria-label="关闭" class="close">×</button><h2 id="heading"></h2>
+<div id="big"></div><div id="sml" class="row"></div><div id="hex" aria-label="背景渐变色值"></div>
+<div id="ctrl" class="row"><button id="prev">上一款</button><a id="save">保存 SVG</a><button id="next">下一款</button></div>
+</dialog>
+<script>
+const design="<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"18 18 72 72\" width=\"512\" height=\"512\" role=\"img\" aria-label=\"CasualNotes 流墨\"><defs><linearGradient id=\"bgA\" gradientUnits=\"userSpaceOnUse\" x1=\"30\" y1=\"18\" x2=\"76\" y2=\"90\"><stop offset=\"0\" stop-color=\"#19CFB3\"/><stop offset=\"0.5\" stop-color=\"#008B83\"/><stop offset=\"1\" stop-color=\"#005961\"/></linearGradient><linearGradient id=\"silkA\" gradientUnits=\"userSpaceOnUse\" x1=\"55\" y1=\"32\" x2=\"41\" y2=\"70\"><stop offset=\"0\" stop-color=\"#FFFFFF\"/><stop offset=\"0.5\" stop-color=\"#F0FFFA\"/><stop offset=\"1\" stop-color=\"#86EFD9\"/></linearGradient><linearGradient id=\"flourishA\" gradientUnits=\"userSpaceOnUse\" x1=\"42\" y1=\"69\" x2=\"76\" y2=\"58\"><stop offset=\"0\" stop-color=\"#C3FFF0\"/><stop offset=\"0.5\" stop-color=\"#65F8C7\"/><stop offset=\"1\" stop-color=\"#DAFF9C\"/></linearGradient></defs><rect x=\"18\" y=\"18\" width=\"72\" height=\"72\" rx=\"17\" fill=\"url(#bgA)\"/><path fill=\"url(#silkA)\" fill-rule=\"evenodd\" d=\"M57.8 48.5 C64.6 41.8 65.7 36.9 60.8 37.1 C51.5 37.4 38.1 53 38.4 63.4 C38.6 69.7 44.5 70.6 51.3 67.8 L54.4 72.5 C41.7 79.5 29.1 75.9 29.9 62 C31 47.7 49.6 29.7 63.1 30.6 C75.9 31.4 74.1 43.7 64.4 50.2 C60.2 53 54.5 52.1 57.8 48.5 Z\"/><path fill=\"url(#flourishA)\" fill-rule=\"evenodd\" d=\"M30.4 67.7 C38.1 79.6 54.9 52.2 69.5 54.6 C74.2 55.4 77.5 58.5 79.8 62.6 C80.4 63.7 79.9 64.3 78.7 63.6 C63.8 54.6 59.9 77.9 41.3 76.5 C35.9 76 31.6 73 30.4 67.7 Z\"/></svg>", colors=[["流墨青","19CFB3 008B83 005961","FFFFFF F0FFFA 86EFD9","C3FFF0 65F8C7 DAFF9C"],["冰川蓝","54CCFF 1875F6 173BBE","FFFFFF EFFBFF 99DEFF","CEFDFF 62F4FD 9DFFF2"],["鸢尾紫","B095FF 7153EC 4331AD","FFFFFF FAF7FF C4B1FF","E4D2FF F1ADFF FFD4DF"],["极光夜","253F67 152341 10132D","89FFF4 59ECFE 6D8BFF","617FFF AD8BFF FF97DD"],["松叶绿","99CD6A 358153 15503B","FFFFF4 FCFFDF B2EBAD","DAFFC0 DFF783 FFF0A3"],["日落橙","FFAD49 FF652F C83342","FFFFFF FFFAEF FFD8A2","FFEAA8 FFCC57 FFF5B2"],["樱花粉","FFA7C8 F15794 B8347C","FFFDFE FFFFFF FFC8DB","FFE1F4 FFD2BD FFF2BE"],["石榴红","FF665F D42544 8D0C3A","FFFFFF FFF4F3 FF9CAD","FFC6CE FF9983 FFE4AE"],["霜白青","FFFFFF F1F8F7 D7EAE9","024E59 007B7E 17AC9E","008D81 0DBF9A 61D2AD"],["燕麦棕","FFFAEC F8EDDB E5CDB2","542E25 7B4737 B27752","9C5631 CF7439 ECAB52"],["钛银灰","656D78 383F4C 151B26","FFFFFF F0F5FC B8C5D5","D7E1ED A4B1C8 E0EAF8"],["曜石金","393633 1D1C1B 0C0D10","FFF9DB FFE9B5 C48D52","DEAC62 F3CE87 FFF8D1"]];
+const $=q=>document.querySelector(q);
+let mode='round', selected=0;
+const code=i=>'A'+String(i+1).padStart(2,'0');
+const icon=(i,tag,r=mode==='round'?17:36)=>{
+ const [name,...sets]=colors[i], sw=sets.join(' ').split(' ');
+ let k=0;
+ return design.replace('流墨',name).replace(/#[0-9A-F]{6}/g,()=> '#'+sw[k++]).replace(/(bg|silk|flourish)A/g,'$1'+tag).replace('rx="17"','rx="'+r+'"');
+}
+function draw(){
+ $('section').innerHTML=colors.map(([name],i)=>'<button class="swatch" data-index="'+i+'">'+icon(i,'choice'+i)+'<span><i>'+code(i)+'</i>'+name+'</span></button>').join('');
+ document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===mode));
+}
+function show(i){
+ selected=i=(i+colors.length)%colors.length;
+ $('#heading').textContent=code(i)+' · '+colors[i][0];
+ $('#big').innerHTML=icon(i,'big');
+ $('#sml').innerHTML=icon(i,'round',17)+icon(i,'circle',36);
+ $('#hex').innerHTML=colors[i][1].split(' ').map(c=>'<span><b style="background:#'+c+'"></b>#'+c+'</span>').join('');
+ $('#save').href='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(icon(i,'A'));
+ $('#save').download='CasualNotes-'+code(i)+'-'+mode+'.svg';
+ if(!$('dialog').open)$('dialog').showModal();
+}
+$('section').onclick=e=>{const button=e.target.closest('[data-index]'); if(button)show(+button.dataset.index)};
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;draw()});
+for(const [sel,cls] of [['#theme','dark'],['#size','compact']]){
+ $(sel).onclick=()=>$(sel).setAttribute('aria-pressed',document.body.classList.toggle(cls));
+}
+$('.close').onclick=()=>$('dialog').close();
+$('#prev').onclick=()=>show(selected-1);$('#next').onclick=()=>show(selected+1);
+$('dialog').onclick=e=>{if(e.target===$('dialog')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}};
+$('dialog').onkeydown=e=>{if(e.key==='ArrowRight')show(selected+1);if(e.key==='ArrowLeft')show(selected-1)};
+if(location.hash==='#board')document.body.classList.add('board');
+draw();
+</script></html>

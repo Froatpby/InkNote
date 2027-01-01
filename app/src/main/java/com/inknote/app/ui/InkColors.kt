@@ -13,7 +13,7 @@ object InkColors {
         val list=read(key).filterNot { it==c }
         Prefs.putString(key,(if(remove) list else listOf(c)+list).take(40).joinToString(","))
     }
-    fun show(ctx:Activity,start:Int,source:View?,applyColor:(Int)->Unit) {
+    fun show(ctx:Activity,start:Int,source:View?,mixed:Boolean=false,opaque:Boolean=false,applyColor:(Int)->Unit) {
         fun dp(x:Int)=UiKit.dp(ctx,x.toFloat())
         fun column()=LinearLayout(ctx).apply { orientation=LinearLayout.VERTICAL }
         val box=column().apply { setPadding(dp(18),dp(6),dp(18),dp(12)) }
@@ -37,10 +37,15 @@ object InkColors {
             box.addView(line)
             bar to value
         }
+        if (opaque) (bars.last().first.parent as View).visibility=View.GONE
         var current=start
         var updating=false
+        var use:Button?=null
         fun display(c:Int,skip:Boolean=false) {
-            updating=true;current=c;sample.dotColor=c
+            updating=true;current=if(opaque) c or -0x1000000 else c;sample.dotColor=current
+            sample.visibility=View.VISIBLE
+            star.isEnabled=true
+            use?.isEnabled=true
             if(!skip) hex.setText("#%06X".format(c and 0xffffff))
             listOf(Color.red(c),Color.green(c),Color.blue(c),Color.alpha(c)).forEachIndexed { i,v ->
                 bars[i].first.progress=v
@@ -91,7 +96,7 @@ object InkColors {
             override fun onItemSelected(a:AdapterView<*>,v:View?,i:Int,id:Long) { colors(i) }
         }
         display(start)
-        val dlg=AlertDialog.Builder(ctx).setTitle("调色板").setView(ScrollView(ctx).apply { addView(box) })
+        val dlg=AlertDialog.Builder(ctx).setTitle(if(mixed) "调色板 · 多种颜色" else "调色板").setView(ScrollView(ctx).apply { addView(box) })
             .setPositiveButton("使用"){_,_-> remember("recentColors",current);applyColor(current) }
             .setNegativeButton("取消",null)
         if(source!=null) dlg.setNeutralButton("页面取色"){_,_->
@@ -109,7 +114,7 @@ object InkColors {
                         PixelCopy.request(ctx.window,Rect(x,y,x+1,y+1),bmp,{ status->
                             val c=if(status==PixelCopy.SUCCESS) (bmp.getPixel(0,0) and 0xffffff) or (current and -0x1000000) else current
                             bmp.recycle()
-                            if(!ctx.isDestroyed) show(ctx,c,source,applyColor)
+                            if(!ctx.isDestroyed) show(ctx,c,source,mixed && status!=PixelCopy.SUCCESS,opaque,applyColor)
                         },source.handler)
                     } else if(event.action==MotionEvent.ACTION_CANCEL) parent.removeView(mask)
                     true
@@ -118,6 +123,12 @@ object InkColors {
                 Toast.makeText(ctx,"点按页面取色",Toast.LENGTH_SHORT).show()
             },250)
         }
-        dlg.show()
+        val dialog=dlg.show()
+        if(mixed) {
+            use=dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply { isEnabled=false }
+            star.isEnabled=false
+            sample.visibility=View.INVISIBLE
+            hex.text.clear()
+        }
     }
 }

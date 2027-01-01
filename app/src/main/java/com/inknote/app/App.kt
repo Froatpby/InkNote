@@ -17,15 +17,23 @@ data class SplitMemory(
     val reversed: Boolean = false,
 )
 
-// Dynamic pane limits are measured by the editor. Only guard corrupt persisted ratios here.
 internal fun Float.validSplitRatio() = if (isFinite()) coerceIn(.01f, .99f) else .5f
 
 class App : Application() {
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            Repo.clearIndexes()
+            com.inknote.app.ui.ThemeFiles.trim()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
         androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_NO)
         com.inknote.app.ui.Palette.load()
+        bg { com.inknote.app.ui.ThemeFiles.prune() }
         com.inknote.app.data.Exchange.recover(filesDir)
         com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(this)
         Repo.init(this)
@@ -35,8 +43,6 @@ class App : Application() {
         lateinit var instance: App
             private set
         val io = Executors.newFixedThreadPool(3)
-        // Keep confirmations ahead of queued thumbnail work and bound the
-        // number of simultaneous high-resolution bitmap allocations.
         internal val excerpts = Executors.newSingleThreadExecutor()
         val saveExec = Executors.newSingleThreadExecutor()
         val main = Handler(Looper.getMainLooper())
@@ -52,6 +58,24 @@ object Prefs {
 
     fun readSplitPage(owner: String, document: String) = splitPages().getInt("$owner:$document", 0)
 
+    @Synchronized
+    internal fun recordSplit(owner: String, document: String) {
+        if (owner == document || owner.isBlank() || document.isBlank()) return
+        val pages = splitPages()
+        val count = "$owner:count:$document"
+        val clock = "$owner:lastChoice"
+        val now = System.currentTimeMillis()
+        val previous = pages.getLong(clock, 0L)
+        val chosen = if (previous in now..now + 1000L) previous + 1 else now
+        pages.edit().putLong(count, pages.getLong(count, 0L) + 1)
+            .putLong("$owner:last:$document", chosen)
+            .putLong(clock, chosen).apply()
+    }
+    internal fun splitUses(owner:String, document:String)=splitPages().getLong("$owner:count:$document",0L)
+    internal fun lastSplit(owner:String, document:String)=splitPages().getLong("$owner:last:$document",0L)
+    internal fun splitOrder(owner:String)=splitPages().getString("$owner:order",null)
+    internal fun saveSplitOrder(owner:String, order:String)=splitPages().edit().putString("$owner:order",order).apply()
+
     fun writeSplitPage(owner: String, document: String, page: Int) {
         if (readSplitPage(owner, document) != page) splitPages().edit().putInt("$owner:$document", page).apply()
     }
@@ -61,6 +85,26 @@ object Prefs {
         val editor = pages.edit()
         pages.all.keys.filter { it.startsWith("$id:") || it.endsWith(":$id") }.forEach { editor.remove(it) }
         editor.apply()
+    }
+
+    internal fun saveFloatingRack(edge: String, x: Float, y: Float) {
+        sp().edit().putString("floatingRackEdge", edge)
+            .putFloat("floatingRackX", x).putFloat("floatingRackY", y).apply()
+    }
+
+    internal fun scratchSize(owner: String): Pair<Float, Float>? {
+        val prefs = sp()
+        val w = prefs.getFloat("scratchWidth.$owner", 0f)
+        val h = prefs.getFloat("scratchHeight.$owner", 0f)
+        return if (w > 0 && h > 0 && w.isFinite() && h.isFinite()) w to h else null
+    }
+
+    internal fun saveScratchSize(owner: String, widthDp: Float, heightDp: Float) {
+        sp().edit().putFloat("scratchWidth.$owner", widthDp).putFloat("scratchHeight.$owner", heightDp).apply()
+    }
+
+    internal fun forgetScratchSize(owner: String) {
+        sp().edit().remove("scratchWidth.$owner").remove("scratchHeight.$owner").apply()
     }
 
     private fun sp() = App.instance.getSharedPreferences("prefs", Context.MODE_PRIVATE)
@@ -80,8 +124,6 @@ object Prefs {
         get() = sp().getBoolean("stylusOnly", true)
         set(v) = sp().edit().putBoolean("stylusOnly", v).apply()
 
-    // Opt in separately from 1.6's automatic repair. A real UP ends the
-    // stroke by default, even after upgrading with the old setting enabled.
     var joinSeparateTouches: Boolean
         get() = sp().getBoolean("joinSeparateTouches", false)
         set(v) = sp().edit().putBoolean("joinSeparateTouches", v).apply()
@@ -140,7 +182,6 @@ object Prefs {
                 put("ts", System.currentTimeMillis())
             }
             root.put(leftId, entry)
-            // Keep most recent 50 document split pairings
             if (root.length() > 50) {
                 val keys = ArrayList<Pair<String, Long>>()
                 val it = root.keys()

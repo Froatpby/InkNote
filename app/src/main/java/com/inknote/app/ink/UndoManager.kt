@@ -2,8 +2,8 @@ package com.inknote.app.ink
 
 import com.inknote.app.model.Page
 import com.inknote.app.model.PageItem
+import com.inknote.app.model.PaperChoice
 import com.inknote.app.model.Stroke
-import com.inknote.app.model.Template
 
 class PageGeometryState(
     val width: Float,
@@ -12,24 +12,23 @@ class PageGeometryState(
     val mt: Float,
     val mr: Float,
     val mb: Float,
-    val template: Template,
-    val bg: Int,
+    val paper: PaperChoice,
     val items: List<PageItem>,
 )
 
 sealed class Change {
     class AddStroke(val page: Page, val stroke: Stroke, val index: Int) : Change()
-    // Dragging and restyling preserve order. Keep only the edited slots, so
-    // repeated moves of one excerpt do not retain hundreds of page copies.
     class Replace(val page: Page, val positions: IntArray,
                   val before: List<PageItem>, val after: List<PageItem>) : Change()
     class Items(val page: Page, val before: List<PageItem>, val after: List<PageItem>) : Change()
-    class Erase(val edits: List<Items>) : Change()
-    class Pages(val before: List<Page>, val after: List<Page>, val focusIndex: Int) : Change()
+    class MultiPage(val edits: List<Items>, val move: Boolean = false) : Change()
+    class Pages(val before: List<Page>, val after: List<Page>, val focusIndex: Int,
+                val afterFocus:Int=focusIndex) : Change() {
+        internal var workbookDeletion:com.inknote.app.model.WorkbookDeletion?=null
+    }
     class Props(
         val pages: List<Page>,
-        val beforeTpl: List<Template>, val afterTpl: List<Template>,
-        val beforeBg: List<Int>, val afterBg: List<Int>,
+        val before: List<PaperChoice>, val after: PaperChoice,
     ) : Change()
     class Margins(
         val pages: List<Page>,
@@ -39,8 +38,6 @@ sealed class Change {
 }
 
 class UndoManager(private val apply: (Change, Boolean) -> Unit) {
-    // A move is a single entry on both timelines. Do not restore an old
-    // page snapshot over newer work in the other notebook.
     private class Entry(val change: Change, val partner: UndoManager? = null, val token: Any? = null)
     private val undoStack = ArrayDeque<Entry>()
     private val redoStack = ArrayDeque<Entry>()
@@ -60,13 +57,16 @@ class UndoManager(private val apply: (Change, Boolean) -> Unit) {
     val canUndo get() = ready(undoStack.lastOrNull(), true)
     val canRedo get() = ready(redoStack.lastOrNull(), false)
 
+    internal fun undoLastAction(): () -> Boolean {
+        val entry = undoStack.lastOrNull()
+        return { entry != null && undoStack.lastOrNull() === entry && undo() }
+    }
+
     private fun notifyBoth(other: UndoManager?) {
         onChanged?.invoke()
         other?.onChanged?.invoke()
     }
 
-    // Discard dependent snapshots on the far side if a branch is abandoned,
-    // the history limit is reached, or the other pane is closed.
     private fun trim(stack: ArrayDeque<Entry>, undo: Boolean, count: Int) {
         repeat(count) {
             val entry = stack.removeFirst()

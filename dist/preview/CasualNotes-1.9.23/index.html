@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CasualNotes · 阅读与主题预览</title>
+<style>
+*{box-sizing:border-box}
+body{background:#faf8f7;color:#302732;margin:0;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{margin:auto;width:min(1440px,96vw,138vh);padding:19px 0 28px}
+header,nav,footer{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+header{justify-content:space-between}
+h1{font:600 20px Georgia,serif;margin:0;letter-spacing:.3px}
+small{font:13px system-ui;color:#766c79}
+nav{margin:14px 0 12px}
+a,button{color:#84405a;font:inherit;text-decoration:none}
+button{background:none;border:none;padding:6px 13px;border-radius:18px;cursor:pointer}
+a:hover{text-decoration:underline}
+button:hover{background:#f3e9ec}
+button[aria-pressed=true]{background:#893f5c;color:white}
+img{display:block;width:100%;aspect-ratio:8/5;object-fit:contain;border-radius:14px;box-shadow:0 4px 21px #4c374012}
+footer{margin-top:10px;justify-content:space-between}
+#hint{margin:0}
+@media(max-width:800px){main{width:94vw}button{font-size:13px;padding:5px 9px}footer{font-size:13px}}
+</style>
+<main>
+<header><h1>CasualNotes <small>Android · 1.9.23</small></h1><a href="../../CasualNotes-1.9.23-A09-shelf.apk" download>下载安装包 ↓</a></header>
+<nav aria-label="切换实机截图"></nav>
+<a id="full" target="_blank" rel="noopener"><img id="shot" alt=""></a>
+<footer><p id="hint" aria-live="polite"></p><small>模拟器实测 · 点图查看原尺寸</small></footer>
+</main>
+<script>
+const screens = [
+['reading','阅读','右下角只显示页码。左右滑动页码翻页，轻点跳转，长按查看总览。'],
+['jump','跳页面板','拖动滑杆或输入目标页码。面板右上角可以添加书签、打开总览。'],
+['overview','页面总览','长按页码打开缩略图，图中为重新打开的第 12 页。'],
+['sideways','横置原稿','一份 12 页的横置 PDF 示例，正文朝向右侧。'],
+['rotate-menu','文件菜单','在「文件」中点「左转」，让这份讲义转正。'],
+['rotation','旋转后','当前阅读方向为 270°，点「还原」恢复。原件和导出方向保持不变。'],
+['themes','主题库','从设置进入主题工作室，在主题库里选择预设，再点「应用主题」。'],
+['garden','言叶之庭','雨庭与新绿，横屏书架按可用宽度自动排列。'],
+['comet','你的名字。','蓝紫暮色与彗星，搭配悬浮笔栏。'],
+['sakura','秒速五厘米','樱花与列车，搭配左侧笔栏。']
+]
+const nav=document.querySelector('nav')
+const choices=screens.map(([key,name])=>{
+ const button=document.createElement('button')
+ button.textContent=name
+ button.onclick=()=>location.hash=key
+ nav.append(button)
+ return button
+})
+function show(){
+ const current=Math.max(0,screens.findIndex(s=>s[0]===location.hash.slice(1)))
+ const [key,name,hint]=screens[current]
+ choices.forEach((button,i)=>button.setAttribute('aria-pressed',String(i===current)))
+ const image=document.querySelector('#shot')
+ image.alt=name
+ image.src=key+'.png'
+ document.querySelector('#full').href=image.src
+ document.querySelector('#hint').textContent=hint
+}
+addEventListener('hashchange',show)
+show()
+</script>
+</html>

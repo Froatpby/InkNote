@@ -1,5 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">墨记</string>
+    <string name="app_name">CasualNotes</string>
+    <string name="shelf_shortcut">%1$s  ›</string>
+    <string name="style_percent">%1$d%%</string>
+    <string name="content_matches">匹配 %1$d 项%2$s</string>
+    <string name="content_skipped">" · %1$d 份未索引"</string>
+    <string name="study_result_count">%1$s　%2$d / %3$d</string>
     <string name="review_heading">复习 %1$d / %2$d　%3$s</string>
+    <string name="preview_wrong_target">《%1$s》错题本</string>
+    <string name="preview_card_target">《%1$s》卡组</string>
+    <string name="preview_location">摘录位置　%1$s</string>
+    <string name="split_order">%1$s ▾</string>
+    <string name="capture_page">%1$d / %2$d</string>
+    <string name="capture_continuation">已选第 %1$d 页，请框选第二段</string>
+    <string name="capture_joined">已自动拼接 · 第 %1$d、%2$d 页</string>
+    <string name="capture_selected">已选第 %1$d 页</string>
+    <string name="capture_adjacent">已选第 %1$d 页，再框相邻页自动拼接</string>
+    <string name="capture_page_number">%1$d</string>
+    <string name="pages_selected">已选 %1$d 页</string>
+    <string name="pages_overview">页面总览 · %1$d 页</string>
+    <string name="page_picker_number">%1$d</string>
+    <string name="page_picker_total">" / %1$d"</string>
+    <string name="board_map_zoom">%1$d%%</string>
+    <string name="search_result_position">%1$d/%2$d</string>
+    <string name="pages_removed_undo">已删除 %1$d 页\u0020\u0020·\u0020\u0020撤销</string>
+    <string name="pen_width_limits">粗细　%1$s</string>
+    <string name="resume_solution">继续从《%1$s》第 %2$d 页摘录</string>
+    <string name="explanation_clip">解析 %1$d</string>
+    <string name="point_unit" translatable="false">pt</string>
+    <string name="ink_pen_range">%1$d%% – %2$d%%</string>
+    <string name="ink_pen_settings">%1$s设置</string>
+    <string name="ink_pen_width">粗细：%1$s pt</string>
+    <string name="ink_pen_selected">✓ %1$s</string>
+    <string name="rotation_current">阅读方向　%1$d°</string>
+    <string name="scratch_note_name">%1$s · 草稿</string>
+    <string name="plot_parameter">a = %1$s</string>
+    <string name="table_position">%1$s%2$d</string>
+    <string name="table_size">%1$d 行　×　%2$d 列</string>
 </resources>

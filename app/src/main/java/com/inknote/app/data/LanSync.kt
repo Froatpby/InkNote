@@ -15,7 +15,6 @@ object LanSync {
     private val sp get()=App.instance.getSharedPreferences("local-peer",0)
     private val running=AtomicBoolean()
     private val deviceId by lazy {
-        // Resetting or replacing a tablet must not propagate an empty book list as deletions.
         val identity=File(App.instance.noBackupFilesDir,"local-device-id")
         if(!identity.exists()) Repo.atomicWrite(identity,java.util.UUID.randomUUID().toString().toByteArray())
         identity.readText()
@@ -152,8 +151,6 @@ object LanSync {
                     x.prepare(out)
                     send(JSONObject().put("staged",true))
                     check(checkReply().getBoolean("commit"))
-                    // Guard and install in a single main-loop turn: no pen-down, tab change
-                    // or delayed local save can slip between the check and the new canvas.
                     val appliedAt = try {
                         onMain {
                             check(available() && x.unchanged()) { "本地编辑有变化，将自动重试" }
